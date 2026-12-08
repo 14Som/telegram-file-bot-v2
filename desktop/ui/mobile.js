@@ -3067,6 +3067,7 @@ function sendUpload(files) {
     if (S.localUpload) toast("Wait for the current upload to finish.", "error");
     return;
   }
+  if (S.uploadCheck) return;
   const limit = Number((S.status || {}).upload_limit) || 0;
   const tooBig = files.find((file) => limit && file.size > limit);
   if (tooBig) {
@@ -3083,12 +3084,112 @@ function sendUpload(files) {
     toast(`${empty.name} is empty.`, "error");
     return;
   }
+  const task = beginUploadCheck(files);
+  S.uploadCheck = task;
+  task.catch(() => {}).finally(() => {
+    if (S.uploadCheck === task) S.uploadCheck = null;
+  });
+}
+
+async function beginUploadCheck(files) {
+  const folder = S.folder || "";
+  let conflicts = [];
+  try {
+    const data = await api("/api/upload/check", {
+      method: "POST",
+      body: { folder, paths: files.map((file) => file.name) }
+    });
+    conflicts = Array.isArray(data && data.conflicts) ? data.conflicts : [];
+  } catch (_) {
+    // A failed check must never stop an upload; just send the files.
+    conflicts = [];
+  }
+  if (!conflicts.length) { startMobileUpload(files, []); return; }
+  promptUploadConflicts(files, conflicts);
+}
+
+function promptUploadConflicts(files, conflicts) {
+  const decisions = new Map();
+  const body = document.createElement("div");
+  const intro = document.createElement("p");
+  intro.className = "dup-intro";
+  intro.textContent = conflicts.length === 1
+    ? "One of these files already exists in this folder. Choose what to do."
+    : `${conflicts.length} of these files already exist in this folder. Choose what to do with each one.`;
+  body.append(intro);
+  for (const conflict of conflicts) {
+    decisions.set(conflict.index, "keep");
+    const row = document.createElement("div");
+    row.className = "dup-row";
+    const info = document.createElement("div");
+    info.className = "dup-info";
+    const name = document.createElement("strong");
+    name.textContent = conflict.name;
+    const meta = document.createElement("small");
+    if (conflict.batch) {
+      meta.textContent = "Picked twice in this batch — the extra copy gets a number.";
+    } else {
+      const existing = conflict.parts
+        ? `${conflict.parts} parts stored`
+        : `${conflict.count} file${conflict.count === 1 ? "" : "s"}`;
+      meta.textContent = `${existing} · ${humanSize(conflict.size)} in ${conflict.folder || S.folder || "this folder"}`;
+    }
+    info.append(name, meta);
+    row.append(info);
+    if (!conflict.batch) {
+      const seg = document.createElement("div");
+      seg.className = "dup-seg";
+      const keep = document.createElement("button");
+      keep.type = "button";
+      keep.textContent = "Keep both";
+      keep.className = "active";
+      const replace = document.createElement("button");
+      replace.type = "button";
+      replace.textContent = "Replace";
+      const choose = (value) => {
+        decisions.set(conflict.index, value);
+        keep.classList.toggle("active", value === "keep");
+        replace.classList.toggle("active", value === "replace");
+      };
+      keep.addEventListener("click", () => choose("keep"));
+      replace.addEventListener("click", () => choose("replace"));
+      seg.append(keep, replace);
+      row.append(seg);
+    }
+    body.append(row);
+  }
+  const note = document.createElement("p");
+  note.className = "dup-intro";
+  note.textContent = "Keep both saves the new copy as “Name (1).ext”. Replace uploads the new copy and then removes the old one.";
+  body.append(note);
+  const actions = document.createElement("div");
+  actions.className = "sheet-buttons";
+  const go = document.createElement("button");
+  go.className = "btn primary";
+  go.textContent = "Upload";
+  go.addEventListener("click", () => {
+    const modes = files.map(() => "");
+    for (const [index, value] of decisions) modes[index] = value;
+    closeSheet();
+    startMobileUpload(files, modes);
+  });
+  const cancel = document.createElement("button");
+  cancel.className = "btn ghost";
+  cancel.textContent = "Cancel";
+  cancel.addEventListener("click", () => closeSheet());
+  actions.append(go, cancel);
+  body.append(actions);
+  openSheet("Files already exist", body);
+}
+
+function startMobileUpload(files, decisions) {
   const client = `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   const folder = S.folder || "";
   const total = files.reduce((sum, file) => sum + file.size, 0);
   const form = new FormData();
   form.append("client", client);
   form.append("paths", JSON.stringify(files.map((file) => file.name)));
+  form.append("modes", JSON.stringify(decisions || []));
   if (folder) form.append("folder", folder);
   for (const file of files) form.append("files", file, file.name);
   const xhr = new XMLHttpRequest();

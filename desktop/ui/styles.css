@@ -2804,6 +2804,52 @@ a { color: var(--accent); }
 .modal-option strong { display: block; color: var(--text); font-size: 12px; font-weight: 600; margin-bottom: 2px; }
 .modal-option span { color: var(--muted); font-size: 11px; line-height: 1.5; }
 .modal-option.danger strong { color: var(--danger); }
+.upload-conflicts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+.upload-conflict {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 10px 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--hover);
+}
+.upload-conflict-info { flex: 1; min-width: 0; }
+.upload-conflict-name {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.upload-conflict-meta { color: var(--faint); font-size: 10.5px; margin-top: 2px; }
+.upload-conflict .seg {
+  flex: none;
+  display: flex;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.upload-conflict .seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.upload-conflict .seg-btn + .seg-btn { border-left: 1px solid var(--border-strong); }
+.upload-conflict .seg-btn:hover { background: var(--hover); color: var(--text); }
+.upload-conflict .seg-btn.active { background: var(--selected); color: var(--accent); font-weight: 600; }
 .thumb-picker {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

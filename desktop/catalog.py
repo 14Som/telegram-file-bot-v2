@@ -564,6 +564,34 @@ class Catalog:
             ).fetchone()
         return row_to_dict(row) if row else None
 
+    def find_upload_conflicts(
+        self, chat_id: int, folder: str, names: List[str]
+    ) -> List[Dict[str, Any]]:
+        """Visible items in one folder whose name matches any of `names`.
+
+        Matching ignores case. A split set is stored under its lead volume
+        name ("<name>.7z.001"), so that variant is looked up too; otherwise
+        re-uploading a big file would silently create a second copy.
+        """
+        wanted = set()
+        for raw in names:
+            name = clean_name(str(raw or ""), "")
+            if not name:
+                continue
+            wanted.add(name.lower())
+            wanted.add(f"{name}.7z.001".lower())
+        if not wanted:
+            return []
+        placeholders = ",".join("?" for _ in wanted)
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM items WHERE chat_id = ? AND hidden = 0"
+                " AND folder = ? COLLATE NOCASE"
+                f" AND lower(name) IN ({placeholders}) ORDER BY part_num, id",
+                (int(chat_id), clean_folder_path(folder, ""), *sorted(wanted)),
+            ).fetchall()
+        return [row_to_dict(row) for row in rows]
+
     def _where(
         self,
         q: str = "",

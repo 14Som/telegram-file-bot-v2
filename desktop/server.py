@@ -61,6 +61,7 @@ from .catalog import (
     Catalog,
     clean_folder_path,
     clean_name,
+    default_folder,
     folder_leaf,
     join_folder,
     normalize_tags,
@@ -80,7 +81,7 @@ log = logging.getLogger("tfe.server")
 
 QUIT = threading.Event()
 COOKIE = "tfe_session"
-APP_VERSION = "2.6.41"
+APP_VERSION = "2.6.43"
 # The Android build extracts the interface next to its writable data and runs
 # the same server there; the desktop EXE keeps using the bundled copy.
 UI_DIR = Path(
@@ -350,6 +351,11 @@ class ThumbRefineBody(BaseModel):
 
 class TransferCancelBody(BaseModel):
     client: str = ""
+
+
+class UploadCheckBody(BaseModel):
+    folder: str = ""
+    paths: List[str] = []
 
 
 class DownloadBody(BaseModel):
@@ -3742,12 +3748,138 @@ async def batch_download(request: Request, ids: str = Query("", max_length=4000)
 
 
 # -------------------------------------------------------------------- uploads
+def _upload_target(
+    base_folder: str, raw: str, fallback: str
+) -> Tuple[str, str, str]:
+    """Split one picked path into (file name, relative dir, target folder)."""
+    parts = [
+        part
+        for part in str(raw or "").replace("\\", "/").split("/")
+        if part not in {"", ".", ".."}
+    ]
+    name = clean_name(parts[-1] if parts else fallback)
+    rel_dir = clean_folder_path("/".join(parts[:-1]), "")
+    target_folder = join_folder(base_folder, rel_dir) if rel_dir else base_folder
+    return name, rel_dir, target_folder
+
+
+def _effective_upload_folder(name: str, folder: str) -> str:
+    """Where an upload actually lands: the catalog files by kind at the root."""
+    if folder:
+        return folder
+    return default_folder(filetypes.classify(name, "document"))
+
+
+def _split_extension(name: str) -> Tuple[str, str]:
+    stem, dot, ext = name.rpartition(".")
+    if not dot or not stem or len(ext) > 16:
+        return name, ""
+    if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z+_-]*", ext):
+        return name, ""
+    return stem, f".{ext}"
+
+
+def _conflict_rows(
+    catalog: Catalog, chat_id: int, name: str, folder: str
+) -> List[Dict[str, Any]]:
+    """Existing visible items an upload with this name would collide with.
+
+    Part sets are expanded to every volume so a Replace also removes the
+    whole old set, not just its first volume.
+    """
+    rows = catalog.find_upload_conflicts(
+        chat_id, _effective_upload_folder(name, folder), [name]
+    )
+    if not rows:
+        return []
+    unique = {int(row["id"]): row for row in rows}
+    for row in rows:
+        if row.get("part_base"):
+            for member in catalog.part_members(
+                chat_id, row["part_base"], row["part_ext"]
+            ):
+                unique.setdefault(int(member["id"]), member)
+    return list(unique.values())
+
+
+def _free_upload_name(
+    catalog: Catalog,
+    chat_id: int,
+    folder: str,
+    name: str,
+    reserved: Set[str],
+) -> str:
+    """First "Name (n).ext" that is not in the vault or this batch."""
+    stem, ext = _split_extension(name)
+    candidate = name
+    number = 0
+    while True:
+        if candidate.lower() not in reserved and not _conflict_rows(
+            catalog, chat_id, candidate, folder
+        ):
+            return candidate
+        number += 1
+        candidate = clean_name(f"{stem} ({number}){ext}")
+
+
+@app.post("/api/upload/check")
+async def check_upload(body: UploadCheckBody, request: Request):
+    """Report upload names that already exist in the target folder."""
+    if NO_UPLOAD:
+        raise TGError("Uploading is disabled in this app.")
+    state = _state(request)
+    info = state.service.status()
+    chat_id = _status_chat_id(info)
+    if not info["authorized"] or not info["vault"] or chat_id is None:
+        raise TGError("Log in and choose your channel before uploading.")
+    base_folder = clean_folder_path(body.folder, "")
+    seen: Set[str] = set()
+    conflicts: List[Dict[str, Any]] = []
+    for index, raw in enumerate(body.paths):
+        name, _rel_dir, target_folder = _upload_target(
+            base_folder, raw, f"File {index + 1}"
+        )
+        key = f"{target_folder.lower()}|{name.lower()}"
+        if key in seen:
+            conflicts.append(
+                {
+                    "index": index,
+                    "name": name,
+                    "folder": _effective_upload_folder(name, target_folder),
+                    "count": 0,
+                    "size": 0,
+                    "parts": 0,
+                    "batch": True,
+                }
+            )
+            continue
+        seen.add(key)
+        rows = await run_in_threadpool(
+            _conflict_rows, state.catalog, chat_id, name, target_folder
+        )
+        if not rows:
+            continue
+        conflicts.append(
+            {
+                "index": index,
+                "name": name,
+                "folder": _effective_upload_folder(name, target_folder),
+                "count": len(rows),
+                "size": sum(int(row.get("size") or 0) for row in rows),
+                "parts": sum(1 for row in rows if int(row.get("part_num") or 0)),
+                "batch": False,
+            }
+        )
+    return {"conflicts": conflicts}
+
+
 @app.post("/api/upload")
 async def upload(
     request: Request,
     files: List[UploadFile] = File(...),
     folder: str = Form(""),
     paths: str = Form("[]"),
+    modes: str = Form("[]"),
     client: str = Form(""),
 ):
     if NO_UPLOAD:
@@ -3756,6 +3888,7 @@ async def upload(
     info = state.service.status()
     if not info["authorized"] or not info["vault"]:
         raise TGError("Log in and choose your channel before uploading.")
+    chat_id = _status_chat_id(info)
     if not files:
         raise TGError("Choose at least one file.")
     try:
@@ -3764,24 +3897,46 @@ async def upload(
         requested = []
     if not isinstance(requested, list):
         requested = []
+    try:
+        decisions = json.loads(modes) if modes else []
+    except json.JSONDecodeError:
+        decisions = []
+    if not isinstance(decisions, list):
+        decisions = []
     base_folder = clean_folder_path(folder, "")
     client_id = re.sub(r"[^a-z0-9-]", "", (client or "").lower())[:64]
     batch = uuid.uuid4().hex
     batch_dir = appconfig.CACHE_DIR / "uploads" / batch
     entries: List[Dict[str, Any]] = []
+    reserved: Set[str] = set()
     try:
         for index, upload_file in enumerate(files):
-            raw = requested[index] if index < len(requested) else upload_file.filename
-            parts = [
-                part
-                for part in str(raw or "").replace("\\", "/").split("/")
-                if part not in {"", ".", ".."}
-            ]
-            name = clean_name(
-                parts[-1] if parts else (upload_file.filename or f"File {index + 1}")
+            name, rel_dir, target_folder = _upload_target(
+                base_folder,
+                requested[index] if index < len(requested) else upload_file.filename,
+                upload_file.filename or f"File {index + 1}",
             )
-            rel_dir = clean_folder_path("/".join(parts[:-1]), "")
-            target_folder = join_folder(base_folder, rel_dir) if rel_dir else base_folder
+            decision = ""
+            if index < len(decisions) and isinstance(decisions[index], str):
+                decision = decisions[index].strip().lower()
+            entry: Dict[str, Any] = {"folder": target_folder}
+            if chat_id is not None and decision == "keep":
+                name = await run_in_threadpool(
+                    _free_upload_name,
+                    state.catalog,
+                    chat_id,
+                    target_folder,
+                    name,
+                    reserved,
+                )
+                entry["rename"] = True
+            elif chat_id is not None and decision == "replace":
+                rows = await run_in_threadpool(
+                    _conflict_rows, state.catalog, chat_id, name, target_folder
+                )
+                if rows:
+                    entry["replace_ids"] = [int(row["id"]) for row in rows]
+            reserved.add(name.lower())
             target_dir = batch_dir / str(index)
             target_dir.mkdir(parents=True, exist_ok=True)
             target = target_dir / name
@@ -3815,15 +3970,15 @@ async def upload(
                 raise HTTPException(status_code=400, detail=f"{name} is empty.")
             label = join_folder(rel_dir, name) or name
             transfer_id = state.service.new_transfer(label, total, client=client_id)
-            entries.append(
+            entry.update(
                 {
                     "path": str(target),
                     "name": name,
-                    "folder": target_folder,
                     "transfer_id": transfer_id,
                     "split": total > PART_SIZE,
                 }
             )
+            entries.append(entry)
     except Exception:
         for entry in entries:
             state.service.transfers.pop(entry["transfer_id"], None)
@@ -3851,6 +4006,30 @@ async def _discard_transfer_items(state: Any, transfer: Dict[str, Any]) -> None:
             )
         except TGError as exc:
             log.warning("Could not remove cancelled part %s: %s", item_id, exc)
+            continue
+        await run_in_threadpool(state.catalog.delete, item_id)
+        if state.service.is_bot_vault():
+            Catalog.clear_bot_vault(state.bot_db, item["message_id"])
+
+
+async def _delete_replaced(state: Any, entry: Dict[str, Any]) -> None:
+    """Remove the files a Replace upload just superseded.
+
+    The new copy is already stored, so a failed delete only leaves a
+    duplicate behind; it must never fail the upload.
+    """
+    ids = list(dict.fromkeys(int(value) for value in entry.get("replace_ids") or []))
+    entry["replace_ids"] = []
+    for item_id in ids:
+        item = await run_in_threadpool(state.catalog.get, item_id)
+        if item is None:
+            continue
+        try:
+            await state.service.delete_message(
+                item["message_id"], item.get("chat_id")
+            )
+        except TGError as exc:
+            log.warning("Could not remove replaced file %s: %s", item_id, exc)
             continue
         await run_in_threadpool(state.catalog.delete, item_id)
         if state.service.is_bot_vault():
@@ -3964,6 +4143,19 @@ async def _run_upload_entry(
                 except Exception as exc:
                     detail = str(exc) or "The file could not be split into parts."
                     raise HTTPException(status_code=500, detail=detail) from exc
+                if entry.get("rename"):
+                    # Keep-both: the set must carry the chosen name so the
+                    # library shows two distinct files rather than a repeat.
+                    renamed = []
+                    for volume in volumes:
+                        suffix = volume.name.rsplit(".", 1)[-1]
+                        target = volume.with_name(f"{entry['name']}.7z.{suffix}")
+                        try:
+                            volume.replace(target)
+                        except OSError:
+                            target = volume
+                        renamed.append(target)
+                    volumes = renamed
                 if transfer is not None:
                     transfer["parts"] = len(volumes)
                 try:
@@ -4009,6 +4201,7 @@ async def _run_upload_entry(
                     raise problem
                 if transfer is not None:
                     transfer.update(state="done", sent=transfer["size"], error=None)
+                await _delete_replaced(state, entry)
             finally:
                 shutil.rmtree(workdir, ignore_errors=True)
         else:
@@ -4019,6 +4212,7 @@ async def _run_upload_entry(
                 )
             finally:
                 gate.release()
+            await _delete_replaced(state, entry)
     except TransferCancelled:
         if transfer is not None:
             transfer.update(state="cancelled", error=None)

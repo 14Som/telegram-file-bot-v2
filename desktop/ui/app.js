@@ -8258,6 +8258,7 @@ function startUpload(input) {
     toast("Wait for the current upload to finish before adding more files.", "error");
     return;
   }
+  if (S.uploadCheck) return;
   const entries = uploadEntries(input);
   if (!entries.length) return;
   const tooBig = entries.find((entry) => entry.file.size > splitMax());
@@ -8265,11 +8266,94 @@ function startUpload(input) {
     toast(`${tooBig.rel} is larger than the ${Math.round(splitMax() / (1024 ** 3))} GB limit this app can split into parts.`, "error", 6000);
     return;
   }
-  const total = entries.reduce((sum, entry) => sum + entry.file.size, 0);
+  const task = beginUpload(entries);
+  S.uploadCheck = task;
+  task.catch(() => {}).finally(() => {
+    if (S.uploadCheck === task) S.uploadCheck = null;
+  });
+}
+async function beginUpload(entries) {
   const folder = S.folder || "";
+  let conflicts = [];
+  try {
+    const data = await api("/api/upload/check", {
+      method: "POST",
+      body: { folder, paths: entries.map((entry) => entry.rel) }
+    });
+    conflicts = Array.isArray(data && data.conflicts) ? data.conflicts : [];
+  } catch (_) {
+    // A failed check must never stop an upload; just send the files.
+    conflicts = [];
+  }
+  if (!ready()) return;
+  if (!conflicts.length) { sendUpload(entries, folder, []); return; }
+  promptUploadConflicts(entries, folder, conflicts);
+}
+function promptUploadConflicts(entries, folder, conflicts) {
+  const decisions = new Map();
+  const list = h("div", { class: "upload-conflicts" });
+  for (const conflict of conflicts) {
+    decisions.set(conflict.index, "keep");
+    const where = ` in ${conflict.folder || folder || "this folder"}`;
+    let meta;
+    let control = null;
+    if (conflict.batch) {
+      meta = h("div", { class: "upload-conflict-meta", text: "Picked twice in this batch — the extra copy is saved with a number." });
+    } else {
+      const existing = conflict.parts
+        ? `${plural(conflict.parts, "part")} stored`
+        : plural(conflict.count, "file");
+      meta = h("div", { class: "upload-conflict-meta", text: `${existing} · ${fmtSize(conflict.size)}${where}` });
+      const keep = h("button", { type: "button", class: "seg-btn active", text: "Keep both" });
+      const replace = h("button", { type: "button", class: "seg-btn", text: "Replace" });
+      const choose = (value) => {
+        decisions.set(conflict.index, value);
+        keep.classList.toggle("active", value === "keep");
+        replace.classList.toggle("active", value === "replace");
+      };
+      keep.addEventListener("click", () => choose("keep"));
+      replace.addEventListener("click", () => choose("replace"));
+      control = h("div", { class: "seg" }, keep, replace);
+    }
+    list.append(
+      h("div", { class: "upload-conflict" },
+        h("div", { class: "upload-conflict-info" },
+          h("div", { class: "upload-conflict-name", text: conflict.name }),
+          meta
+        ),
+        control
+      )
+    );
+  }
+  const content = h("div", {},
+    h("p", { class: "modal-note", text: `${plural(conflicts.length, "file")} already ${conflicts.length === 1 ? "exists" : "exist"} in this folder. Choose what to do with ${conflicts.length === 1 ? "it" : "each one"}.` }),
+    list,
+    h("p", { class: "modal-note", text: "Keep both saves the new copy as “Name (1).ext”. Replace uploads the new copy and then removes the old one." })
+  );
+  openModal({
+    title: "Files already exist",
+    content,
+    actions: [
+      { label: "Cancel", onClick: closeModal },
+      {
+        label: "Upload",
+        class: "primary",
+        onClick: () => {
+          const modes = entries.map(() => "");
+          for (const [index, value] of decisions) modes[index] = value;
+          closeModal();
+          sendUpload(entries, folder, modes);
+        }
+      }
+    ]
+  });
+}
+function sendUpload(entries, folder, decisions) {
+  const total = entries.reduce((sum, entry) => sum + entry.file.size, 0);
   const client = `c${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   const form = new FormData();
   form.append("paths", JSON.stringify(entries.map((entry) => entry.rel)));
+  form.append("modes", JSON.stringify(decisions || []));
   form.append("client", client);
   for (const entry of entries) form.append("files", entry.file, entry.file.name);
   if (folder) form.append("folder", folder);
