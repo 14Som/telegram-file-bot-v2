@@ -409,6 +409,18 @@ class Catalog:
                 self._cache.clear()
             conn.close()
 
+    @contextmanager
+    def content_connect(self):
+        path = self.path.parent / "content-index.db"
+        conn = sqlite3.connect(path, timeout=15)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("CREATE TABLE IF NOT EXISTS content_index (item_id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL DEFAULT 0, doc_id INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL DEFAULT '', visual_hash TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', indexed_at TEXT NOT NULL DEFAULT (datetime('now')), status TEXT NOT NULL DEFAULT 'ready', error TEXT NOT NULL DEFAULT '')")
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
     def init(self, chat_id: Optional[int] = None) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA)
@@ -1702,6 +1714,128 @@ class Catalog:
                     }
                 )
         return {"groups": output, "wasted": wasted, "group_count": len(output)}
+
+    def _content_join(self, conn):
+        conn.execute("ATTACH DATABASE ? AS library", (str(self.path),))
+        return (
+            " FROM library.items i LEFT JOIN content_index c ON "
+            "c.item_id=i.id AND c.chat_id=i.chat_id AND c.message_id=i.message_id "
+            "AND c.doc_id=COALESCE(i.doc_id,0) AND c.size=COALESCE(i.size,0) "
+            f"WHERE i.hidden=0 AND {part_visible_sql('i')} AND i.chat_id=? "
+        )
+
+    def content_status(self, chat_id: Optional[int] = None) -> Dict[str, Any]:
+        with self.content_connect() as conn:
+            join = self._content_join(conn)
+            row = conn.execute(
+                "SELECT COUNT(*) total, SUM(c.status='ready') AS ready_count, "
+                "SUM(c.status='error' OR c.error<>'') failed" + join,
+                (int(chat_id or 0),),
+            ).fetchone()
+        total, indexed, failed = (int(row[key] or 0) for key in ("total", "ready_count", "failed"))
+        return {"total": total, "indexed": indexed, "failed": failed,
+                "state": "ready" if indexed == total else ("partial" if indexed else "idle")}
+
+    def content_current(self, item: Dict[str, Any], chat_id: int) -> bool:
+        with self.content_connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM content_index WHERE item_id=? AND chat_id=? "
+                "AND message_id=? AND doc_id=? AND size=? AND status='ready'",
+                (int(item["id"]), int(chat_id), int(item.get("message_id") or 0),
+                 int(item.get("doc_id") or 0), int(item.get("size") or 0)),
+            ).fetchone()
+        return row is not None
+
+    def put_content(self, item_id: int, chat_id: int, fingerprint: str, content: str,
+                    status: str = "ready", error: str = "", message_id: int = 0,
+                    doc_id: int = 0, size: int = 0, visual_hash: str = "") -> None:
+        with self.content_connect() as conn:
+            conn.execute(
+                "INSERT INTO content_index(item_id,chat_id,message_id,doc_id,size,fingerprint,"
+                "visual_hash,content,status,error,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,datetime('now')) "
+                "ON CONFLICT(item_id) DO UPDATE SET chat_id=excluded.chat_id,"
+                "message_id=excluded.message_id,doc_id=excluded.doc_id,size=excluded.size,"
+                "fingerprint=excluded.fingerprint,visual_hash=excluded.visual_hash,"
+                "content=excluded.content,status=excluded.status,error=excluded.error,"
+                "indexed_at=excluded.indexed_at",
+                (int(item_id), int(chat_id), int(message_id or 0), int(doc_id or 0),
+                 int(size or 0), fingerprint or "", visual_hash or "", content or "", status, error or ""),
+            )
+
+    def content_search(self, chat_id: int, query: str, limit: int = 100) -> List[Dict[str, Any]]:
+        terms = query.lower().split()[:20]
+        if not terms:
+            return []
+        with self.content_connect() as conn:
+            join = self._content_join(conn)
+            predicates = " AND ".join("instr(lower(c.content), ?) > 0" for _ in terms)
+            rows = conn.execute(
+                "SELECT i.*, c.content AS indexed_content" + join +
+                f"AND c.status='ready' AND {predicates} ORDER BY i.id DESC LIMIT ?",
+                (int(chat_id), *terms, max(1, min(int(limit), 500))),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = row_to_dict(row)
+            text = item.pop("indexed_content", "") or ""
+            lower = text.lower()
+            at = min((lower.find(term) for term in terms if lower.find(term) >= 0), default=0)
+            item["snippet"] = text[max(0, at - 90):at + 220].replace("\n", " ").strip()
+            result.append(item)
+        return result
+
+    def fingerprint_duplicates(self, chat_id: int, limit: int = 100) -> Dict[str, Any]:
+        with self.content_connect() as conn:
+            join = self._content_join(conn)
+            rows = conn.execute(
+                "SELECT i.*, c.fingerprint AS indexed_hash" + join +
+                "AND c.status='ready' AND c.fingerprint<>'' ORDER BY i.id",
+                (int(chat_id),),
+            ).fetchall()
+        by_hash = {}
+        for row in rows:
+            item = row_to_dict(row)
+            fingerprint = item.pop("indexed_hash")
+            by_hash.setdefault(fingerprint, []).append(item)
+        groups = []
+        wasted = 0
+        for fingerprint, entries in by_hash.items():
+            if len(entries) < 2:
+                continue
+            wasted += sum(int(item["size"] or 0) for item in entries[1:])
+            groups.append({"type": "exact", "fingerprint": fingerprint, "name": entries[0]["name"],
+                           "size": int(entries[0]["size"] or 0), "count": len(entries), "items": entries})
+            if len(groups) >= limit:
+                break
+        return {"groups": groups, "wasted": wasted, "group_count": len(groups)}
+
+    def visual_duplicates(self, chat_id: int, threshold: int = 8, limit: int = 100) -> Dict[str, Any]:
+        with self.content_connect() as conn:
+            join = self._content_join(conn)
+            rows = conn.execute(
+                "SELECT i.*, c.visual_hash AS indexed_hash" + join +
+                "AND c.status='ready' AND length(c.visual_hash)=64 ORDER BY i.id",
+                (int(chat_id),),
+            ).fetchall()
+        candidates = []
+        for row in rows:
+            item = row_to_dict(row)
+            candidates.append((item, int(item.pop("indexed_hash"), 2)))
+        groups, used = [], set()
+        for index, (item, visual_hash) in enumerate(candidates):
+            if item["id"] in used:
+                continue
+            entries = [item]
+            for other, other_hash in candidates[index + 1:]:
+                if other["id"] not in used and (visual_hash ^ other_hash).bit_count() <= threshold:
+                    entries.append(other)
+            if len(entries) > 1:
+                used.update(entry["id"] for entry in entries)
+                groups.append({"type": "similar", "threshold": threshold, "name": item["name"],
+                               "count": len(entries), "items": entries})
+                if len(groups) >= limit:
+                    break
+        return {"groups": groups, "group_count": len(groups)}
 
     def library_stats(self, chat_id: Optional[int] = None) -> Dict[str, Any]:
         clause = f"WHERE hidden = 0 AND {part_visible_sql()}"

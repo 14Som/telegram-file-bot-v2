@@ -297,6 +297,11 @@ const S = {
   kind: "",
   collection: null,
   watching: false,
+  mediaKind: "",
+  mediaView: "tiles",
+  explorerView: null,
+  transferCenterFilter: "all",
+  transferCenterQuery: "",
   favorite: false,
   hiddenOnly: false,
   renderedStage: "",
@@ -926,6 +931,8 @@ async function loadVaults(refresh) {
 
 function resetVaultView() {
   closeViewer();
+  $("transferCenter").hidden = true;
+  S.mediaKind = "";
   S.selection.clear();
   S.selectionAnchor = null;
   S.selectedId = null;
@@ -2500,19 +2507,20 @@ function renderSidebar() {
   $("countHidden").textContent = stats.hidden ? String(stats.hidden) : "";
   $("countPlaying").textContent = stats.playing ? String(stats.playing) : "";
   $("countStars").textContent = S.nav.stars ? String(S.nav.stars) : "";
+  const transferCount = S.transfers.filter((entry) => transferActive(entry.state)).length + (S.localUpload ? 1 : 0);
+  $("countTransfers").textContent = transferCount ? String(transferCount) : "";
+  const mediaCount = (S.nav.kinds || []).filter((entry) => ["video", "audio", "image", "document"].includes(entry.kind))
+    .reduce((sum, entry) => sum + (entry.count || 0), 0);
+  $("countMedia").textContent = mediaCount ? String(mediaCount) : "";
   $("storageCount").textContent = plural(stats.count || 0, "file");
   $("storageSize").textContent = fmtSize(stats.size || 0);
   const bar = $("storageBar");
   if (bar && bar.parentElement) bar.parentElement.hidden = true;
 
   document.querySelectorAll("#nav .nav-item").forEach((node) => {
-    const active = !S.folder && !S.tag && !S.collection &&
-      ((node.dataset.nav === "all" && S.navMode === "all") ||
-       (node.dataset.nav === "recent" && S.navMode === "recent") ||
-       (node.dataset.nav === "continue" && S.navMode === "continue") ||
-       (node.dataset.nav === "favorites" && S.navMode === "favorites") ||
-       (node.dataset.nav === "stars" && S.navMode === "stars") ||
-       (node.dataset.nav === "hidden" && S.navMode === "hidden"));
+    const centerOpen = !$("transferCenter").hidden;
+    const active = centerOpen ? node.dataset.nav === "transfers" :
+      !S.folder && !S.tag && !S.collection && node.dataset.nav === S.navMode;
     node.classList.toggle("active", active);
   });
 
@@ -2651,6 +2659,7 @@ function renderSidebar() {
   }
   $("clearTagBtn").hidden = !S.tag;
   updateFilterBadge();
+  renderMediaSubnav();
   updateBreadcrumb();
   updateStatusCounts();
 }
@@ -2678,10 +2687,36 @@ function renderKindOptions() {
   for (const kind of S.nav.kinds || []) {
     options.push(h("option", { value: kind.kind, text: `${kind.label} (${kind.count})` }));
   }
-  select.replaceChildren(...options);
   const exists = (S.nav.kinds || []).some((kind) => kind.kind === current);
-  S.kind = exists ? current : "";
+  if (S.navMode === "media" && current && !exists) {
+    options.push(h("option", { value: current, text: "No files of this type" }));
+  }
+  select.replaceChildren(...options);
+  S.kind = exists || S.navMode === "media" ? current : "";
   select.value = S.kind;
+}
+function mediaKindCounts() {
+  const counts = {};
+  for (const entry of S.nav.kinds || []) counts[entry.kind] = entry.count || 0;
+  counts.continue = (S.nav.stats && S.nav.stats.playing) || 0;
+  return counts;
+}
+function renderMediaSubnav() {
+  const host = $("mediaSubnav");
+  if (!host) return;
+  const active = S.navMode === "media";
+  if (!active && S.explorerView !== null) syncMediaView();
+  host.hidden = !active;
+  host.closest(".main").classList.toggle("media-library", active);
+  $("kindSelect").disabled = active;
+  const counts = mediaKindCounts();
+  host.querySelectorAll("[data-media-kind]").forEach((button) => {
+    const key = button.dataset.mediaKind;
+    button.classList.toggle("active", active && S.mediaKind === key);
+    button.setAttribute("aria-selected", active && S.mediaKind === key ? "true" : "false");
+    const count = button.querySelector("span");
+    if (count) count.textContent = counts[key] ? String(counts[key]) : "";
+  });
 }
 function updateStatusCounts() {
   if (isStarCatalogue()) {
@@ -2707,7 +2742,8 @@ function updateStatusCounts() {
 }
 function updateBreadcrumb() {
   const nodes = [];
-  const rootLabel = S.navMode === "stars" ? "Stars"
+  const rootLabel = S.navMode === "media" ? "Media library"
+    : S.navMode === "stars" ? "Stars"
     : S.navMode === "favorites" ? "Favorites"
     : S.navMode === "recent" ? "Recent"
     : S.navMode === "continue" ? "Continue watching"
@@ -2921,6 +2957,7 @@ function scopedEmptyContent() {
 function renderItems() {
   stopHoverPreview();
   showLoading(false);
+  renderMediaSubnav();
   const catalogue = isStarCatalogue();
   $("starCatalogue").hidden = !catalogue;
   $("starBanner").hidden = !S.starId;
@@ -3312,6 +3349,11 @@ function buildTile(item) {
       text: `★ ${Number(item.movie.rating).toFixed(1)}`
     }));
   }
+  if (S.navMode === "media" && Number(item.duration) > 0 && Number(item.play_pos) > 0) {
+    const fraction = Math.min(100, Math.max(0, 100 * Number(item.play_pos) / Number(item.duration)));
+    media.append(h("div", { class: "media-resume-track", title: "Playback progress" },
+      h("i", { style: `width:${fraction}%` })));
+  }
   const part = partLabel(item);
   if (part) media.append(h("span", { class: "tile-badge", text: part }));
   if (item.favorite) media.append(h("span", { class: "tile-badge", style: "right:auto;left:6px;display:grid;place-items:center", html: svgRaw("starFilled") }));
@@ -3336,8 +3378,11 @@ function updateViewButtons() {
 }
 function setView(view) {
   S.view = view === "tiles" ? "tiles" : "details";
-  localStorage.setItem("tfe_view", S.view);
-  savePrefs({ view: S.view });
+  if (S.navMode === "media") S.mediaView = S.view;
+  else {
+    localStorage.setItem("tfe_view", S.view);
+    savePrefs({ view: S.view });
+  }
   updateViewButtons();
   updateSortArrows();
   renderItems();
@@ -3385,7 +3430,18 @@ function setSort(sort, explicitDir) {
 function setStatus(text) {
   $("statusText").textContent = text || "";
 }
+function syncMediaView() {
+  if (S.navMode === "media") {
+    if (S.explorerView === null) S.explorerView = S.view;
+    S.view = S.mediaView;
+  } else if (S.explorerView !== null) {
+    S.view = S.explorerView;
+    S.explorerView = null;
+  }
+  updateViewButtons();
+}
 function setScope(scope, pushHistory) {
+  if (!$("transferCenter").hidden) $("transferCenter").hidden = true;
   const previous = { navMode: S.navMode, folder: S.folder, tag: S.tag, kind: S.kind, favorite: S.favorite, starId: S.starId };
   S.navMode = scope.navMode !== undefined ? scope.navMode : "all";
   S.folder = scope.folder || "";
@@ -3395,11 +3451,12 @@ function setScope(scope, pushHistory) {
     ? Number(scope.collection)
     : (S.navMode === "collection" ? S.collection : null);
   S.watching = scope.watching !== undefined ? Boolean(scope.watching) : S.navMode === "continue";
-  if (S.watching) S.navMode = "continue";
+  if (S.watching && S.navMode !== "media") S.navMode = "continue";
   if (S.collection) S.navMode = "collection";
   if (S.starId) S.navMode = "stars";
   if (scope.kind !== undefined) S.kind = scope.kind;
   else if (S.folder || S.tag) S.kind = "";
+  syncMediaView();
   S.favorite = S.navMode === "favorites";
   S.hiddenOnly = S.navMode === "hidden";
   if (scope.sort) S.sort = scope.sort;
@@ -3478,6 +3535,8 @@ function applyHistory() {
   S.starId = snap.starId || null;
   S.collection = snap.collection || null;
   S.watching = Boolean(snap.watching);
+  S.mediaKind = snap.mediaKind || (S.navMode === "media" ? (S.kind || "video") : "");
+  syncMediaView();
   S.favorite = snap.favorite;
   S.hiddenOnly = snap.navMode === "hidden";
   S.sort = snap.sort || S.sort;
@@ -3503,7 +3562,7 @@ function snapshot() {
   return {
     navMode: S.navMode, folder: S.folder, tag: S.tag, kind: S.kind,
     favorite: S.favorite, sort: S.sort, dir: S.dir, starId: S.starId,
-    collection: S.collection, watching: S.watching
+    collection: S.collection, watching: S.watching, mediaKind: S.mediaKind
   };
 }
 function pushSnapshot() {
@@ -3522,7 +3581,7 @@ function goUp() {
     navigateScope({ navMode: "stars", starId: null, q: "" });
     return;
   }
-  if (S.collection || S.watching) {
+  if (S.collection || (S.watching && S.navMode !== "media")) {
     navigateScope({ navMode: "all", folder: "", tag: "", kind: "", q: "" });
     return;
   }
@@ -6261,6 +6320,68 @@ function openBulkMenu(event) {
 }
 
 /* --------------------------------------------------------------- dialogs */
+function openContentSearchDialog() {
+  const query = inputEl({ type: "search", placeholder: "Search inside indexed documents…", autocomplete: "off" });
+  const status = h("p", { class: "modal-note", role: "status", text: "Checking index…" });
+  const results = h("div", { class: "content-search-results" });
+  const progress = h("progress", { max: 1, value: 0, class: "content-index-progress", hidden: true });
+  let timer = null;
+  let searchVersion = 0;
+  const renderStatus = async () => {
+    clearTimeout(timer);
+    if (!status.isConnected) return;
+    try {
+      const data = await api("/api/index/content");
+      if (!status.isConnected) return;
+      const job = data.job || {};
+      const running = job.state === "running";
+      status.textContent = running
+        ? `Indexing ${job.done || 0} of ${job.total || data.total || 0} files…`
+        : `${data.indexed || 0} of ${data.total || 0} files indexed${data.failed ? ` · ${data.failed} with unavailable content or errors` : ""}${job.state === "cancelled" ? " · Cancelled" : ""}`;
+      progress.hidden = !running;
+      progress.max = Math.max(1, job.total || data.total || 1);
+      progress.value = job.done || 0;
+      if (running) timer = setTimeout(renderStatus, 750);
+      if (job.state === "error") status.textContent += ` · ${job.error || "Index failed"}`;
+    } catch (error) { status.textContent = error.message || "Index status unavailable."; }
+  };
+  const renderResults = (items) => {
+    results.replaceChildren(...(items.length ? items.map((item) => {
+      const open = btn("Open", "btn", () => { closeModal(); openViewerFor(item); });
+      const reveal = btn("Reveal", "btn", () => { closeModal(); navigateScope({ navMode: "all", folder: "", q: item.name, kind: "" }); });
+      return h("article", { class: "content-search-result" }, h("strong", { text: item.name }),
+        h("p", { text: item.snippet || "" }), h("div", { class: "content-search-actions" }, open, reveal));
+    }) : [h("p", { class: "modal-note", text: "No indexed content matches yet." })]));
+  };
+  const run = async () => {
+    const version = ++searchVersion;
+    const text = query.value.trim();
+    if (!text) { results.replaceChildren(); return; }
+    try {
+      const data = await api(`/api/search/content?q=${encodeURIComponent(text)}`);
+      if (version === searchVersion && results.isConnected) renderResults(data.items || []);
+    } catch (error) { toast(error.message || "Content search failed.", "error"); }
+  };
+  const index = async (force) => {
+    try {
+      await api("/api/index/content", { method: "POST", body: { force } });
+      await renderStatus();
+    } catch (error) { toast(error.message || "Indexing failed.", "error"); }
+  };
+  const cancel = async () => {
+    try { await api("/api/index/content", { method: "DELETE" }); await renderStatus(); }
+    catch (error) { toast(error.message || "Cancellation failed.", "error"); }
+  };
+  query.addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); run(); } });
+  openModal({ title: "Search inside your vault", subtitle: "Documents, PDFs, books and local image OCR", wide: true,
+    content: h("div", { class: "content-search-dialog" },
+      h("div", { class: "content-search-row" }, query, btn("Search", "btn primary", run)),
+      status, progress, h("p", { class: "modal-note", text: "Indexing reads files from Telegram and stores searchable text and fingerprints locally. Large files over 64 MiB are fingerprinted only. The first scan can take time." }), results),
+    actions: [{ label: "Index / Retry", class: "primary", onClick: () => index(false) },
+      { label: "Rebuild", onClick: () => index(true) }, { label: "Cancel indexing", onClick: cancel },
+      { label: "Refresh", onClick: async () => { await renderStatus(); await run(); } }, { label: "Close", onClick: closeModal }] });
+  renderStatus();
+}
 function openModal(options) {
   const root = $("modalRoot");
   $("modalTitle").textContent = options.title || "";
@@ -6851,59 +6972,61 @@ function promptBatchRename() {
   input.focus();
 }
 async function promptDuplicates() {
-  let report;
-  try {
-    report = await api("/api/reports/duplicates?limit=100");
-  } catch (error) { toast(error.message, "error"); return; }
+  let mode = "name";
+  let requestVersion = 0;
   const content = h("div", { class: "report" });
-  if (!report.groups.length) {
-    content.append(h("p", { text: "No files share the same name and size in this vault." }));
-  }
-  const reload = async () => {
-    try { await Promise.all([loadNav(), loadItems({ reset: true })]); } catch (_) { /* best effort */ }
-  };
-  for (const group of report.groups) {
-    const rows = h("div", { class: "dupe-items" });
-    for (const entry of group.items) {
-      const reveal = btn("Reveal", "link-btn", () => {
-        closeModal();
-        navigateScope({ navMode: "all", q: entry.name, folder: "", tag: "", kind: "" });
-      });
-      const remove = btn("Remove", "link-btn danger", async () => {
-        remove.disabled = true;
-        try {
-          await api(`/api/items/${entry.id}?remote=0`, { method: "DELETE" });
-          toast("Removed from the library. Restore it from Hidden if needed.", "success", 5000);
-          await reload();
-          promptDuplicates();
-        } catch (error) {
-          remove.disabled = false;
-          toast(error.message, "error");
-        }
-      });
-      rows.append(h("div", { class: "dupe-row" },
-        h("span", { class: "dupe-name", text: entry.name, title: entry.name }),
-        h("span", { class: "dupe-meta", text: `${entry.folder || "—"} · ${fmtDate(entry.tg_date || entry.added_at, true)}` }),
-        reveal, remove
-      ));
+  const subtitle = h("p", { class: "modal-note" });
+  const tabs = h("div", { class: "dupe-tabs" });
+  const modes = [["name", "Name + size"], ["exact", "Exact bytes"], ["visual", "Similar images"]];
+  modes.forEach(([key, label]) => tabs.append(btn(label, "btn", () => load(key))));
+  const render = report => {
+    content.replaceChildren();
+    const groups = report.groups || [];
+    if (!groups.length) content.append(h("p", { text: "No duplicate groups found." }));
+    for (const group of groups) {
+      const rows = h("div", { class: "dupe-items" });
+      for (const entry of group.items) {
+        const open = btn("Open", "link-btn", () => { closeModal(); openViewerFor(entry); });
+        const reveal = btn("Reveal", "link-btn", () => { closeModal(); navigateScope({ navMode: "all", q: entry.name, folder: "", tag: "", kind: "" }); });
+        const remove = btn("Remove", "link-btn danger", async () => {
+          remove.disabled = true;
+          try {
+            await api(`/api/items/${entry.id}?remote=0`, { method: "DELETE" });
+            toast("Removed from the library. Restore it from Hidden if needed.", "success", 5000);
+            await Promise.all([loadNav(), loadItems({ reset: true })]);
+            await load(mode);
+          } catch (error) { remove.disabled = false; toast(error.message, "error"); }
+        });
+        rows.append(h("div", { class: "dupe-row" },
+          h("span", { class: "dupe-name", text: entry.name, title: entry.name }),
+          h("span", { class: "dupe-meta", text: `${fmtSize(entry.size || 0)} · ${entry.folder || "—"}` }),
+          open, reveal, remove));
+      }
+      content.append(h("div", { class: "dupe-group" },
+        h("div", { class: "dupe-head" }, h("strong", { text: group.name }),
+          h("span", { class: "dupe-meta", text: `${group.count} copies` })), rows));
     }
-    content.append(h("div", { class: "dupe-group" },
-      h("div", { class: "dupe-head" },
-        h("strong", { text: group.name }),
-        h("span", { class: "dupe-meta", text: `${group.count} ${group.count === 1 ? "copy" : "copies"} · ${fmtSize(group.size)} each` })
-      ),
-      rows
-    ));
-  }
-  openModal({
-    title: "Duplicate files",
-    subtitle: `${plural(report.group_count, "group")} · about ${fmtSize(report.wasted)} could be freed`,
-    wide: true,
-    content: h("div", {}, content,
-      h("p", { class: "modal-note", text: "Duplicates are matched by name and size. Removing only hides the entry in this library; the Telegram message stays unless you delete it from the file menu." })
-    ),
-    actions: [{ label: "Close", onClick: closeModal }, { label: "Rescan", onClick: () => promptDuplicates() }]
-  });
+    subtitle.textContent = `${plural(report.group_count || 0, "group")}${report.wasted ? ` · about ${fmtSize(report.wasted)} could be freed` : ""}`;
+  };
+  const load = async nextMode => {
+    mode = nextMode;
+    const version = ++requestVersion;
+    Array.from(tabs.children).forEach((tab, index) => tab.classList.toggle("primary", modes[index][0] === mode));
+    content.replaceChildren(h("p", { class: "modal-note", text: "Scanning duplicates…"}));
+    try {
+      const url = mode === "name" ? "/api/reports/duplicates?limit=100" : `/api/reports/duplicates/${mode}?limit=100`;
+      const report = await api(url);
+      if (version === requestVersion && content.isConnected) render(report);
+    } catch (error) {
+      if (version === requestVersion) content.replaceChildren(h("p", { class: "modal-note", text: error.message || "Duplicate scan failed." }));
+    }
+  };
+  openModal({ title: "Duplicate files", subtitle: "Compare names, exact fingerprints and visual similarity", wide: true,
+    content: h("div", {}, tabs, subtitle, content,
+      h("p", { class: "modal-note", text: "Run the content index for exact and visual matches. Similar images are candidates for review. Remove hides a file in your library and can be undone from Hidden." })),
+    actions: [{ label: "Index files", onClick: openContentSearchDialog }, { label: "Rescan", onClick: () => load(mode) },
+      { label: "Close", onClick: closeModal }] });
+  await load(mode);
 }
 async function promptStorage() {
   let report;
@@ -8606,6 +8729,102 @@ function renderTransfers() {
     : (paused ? `${paused} paused` : "");
   if (!S.localUpload && !S.transfers.length) bar.hidden = true;
   syncTransferHeight();
+  $("countTransfers").textContent = active ? String(active) : "";
+  renderTransferCenter();
+}
+function transferCenterBucket(state) {
+  if (transferActive(state)) return "active";
+  if (state === "paused") return "paused";
+  if (state === "error") return "failed";
+  if (state === "cancelled") return "cancelled";
+  return "completed";
+}
+function openTransferCenter() {
+  const center = $("transferCenter");
+  if (!center) return;
+  center.hidden = false;
+  renderTransferCenter();
+  renderSidebar();
+  const search = $("transferCenterSearch");
+  if (search) search.focus();
+}
+function closeTransferCenter() {
+  const center = $("transferCenter");
+  if (!center) return;
+  center.hidden = true;
+  renderSidebar();
+}
+function renderTransferCenter() {
+  const center = $("transferCenter");
+  const list = $("transferCenterList");
+  if (!center || !list || center.hidden) return;
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusId = focused?.closest("[data-transfer-id]")?.dataset.transferId;
+  const focusLabel = focused?.textContent;
+  const entries = S.transfers.slice();
+  if (S.localUpload) entries.unshift({
+    id: "local-upload", name: S.localUpload.name, state: "uploading",
+    sent: S.localUpload.sent, size: S.localUpload.size, kind: "upload"
+  });
+  const query = String(S.transferCenterQuery || "").toLowerCase();
+  const filtered = entries.filter((entry) => {
+    const bucket = transferCenterBucket(entry.state);
+    return (S.transferCenterFilter === "all" || bucket === S.transferCenterFilter)
+      && (!query || String(entry.name || "").toLowerCase().includes(query));
+  });
+  const counts = { active: 0, paused: 0, completed: 0, failed: 0, cancelled: 0 };
+  entries.forEach((entry) => { counts[transferCenterBucket(entry.state)] += 1; });
+  $("transferCenterSummary").replaceChildren(
+    ...[["active", "Active", "teal"], ["paused", "Paused", "amber"], ["completed", "Completed", "green"], ["failed", "Failed", "red"]]
+      .map(([key, label, tone]) => h("div", { class: `transfer-stat ${tone}` },
+        h("strong", { text: String(counts[key]) }), h("span", { text: label })))
+  );
+  list.replaceChildren();
+  if (!filtered.length) {
+    list.append(h("div", { class: "transfer-center-empty" },
+      h("strong", { text: entries.length ? "No matching transfers" : "No transfers yet" }),
+      h("span", { text: entries.length ? "Try another status or search." : "Downloads and uploads will appear here." })));
+    return;
+  }
+  filtered.forEach((transfer) => {
+    const pct = transferPercent(transfer);
+    const state = transfer.state;
+    const actions = h("div", { class: "transfer-center-actions" });
+    const download = transfer.kind === "download";
+    if (transfer.id !== "local-upload" && download && (state === "downloading" || state === "queued")) {
+      const button = h("button", { class: "link-btn", type: "button", text: "Pause" });
+      button.onclick = () => pauseTransfer(transfer.id); actions.append(button);
+    } else if (transfer.id !== "local-upload" && download && (state === "paused" || state === "error")) {
+      const button = h("button", { class: "link-btn", type: "button", text: state === "error" ? "Retry" : "Resume" });
+      button.onclick = () => resumeTransfer(transfer.id); actions.append(button);
+    }
+    if (transfer.id === "local-upload") {
+      const button = h("button", { class: "link-btn", type: "button", text: "Cancel" });
+      button.onclick = cancelLocalUpload; actions.append(button);
+    } else if (transferActive(state) || state === "paused") {
+      const button = h("button", { class: "link-btn", type: "button", text: "Cancel" });
+      button.onclick = () => cancelTransfer(transfer.id); actions.append(button);
+    } else if (state === "done" && download) {
+      const button = h("button", { class: "link-btn", type: "button", text: "Show in folder" });
+      button.onclick = () => revealTransfer(transfer.id); actions.append(button);
+    } else if (state === "ready" && transfer.result_url) {
+      const button = h("button", { class: "link-btn", type: "button", text: "Save file" });
+      button.onclick = () => saveMergedFile(transfer.result_url); actions.append(button);
+    }
+    list.append(h("article", { class: `transfer-center-row ${state}`, "data-transfer-id": transfer.id },
+      h("div", { class: "transfer-center-row-head" },
+        h("strong", { text: transfer.name || "Untitled transfer", title: transfer.name || "" }),
+        h("span", { class: "transfer-center-state", text: state })),
+      h("div", { class: "transfer-track" }, h("i", { style: `width:${pct}%` })),
+      h("div", { class: "transfer-center-row-foot" },
+        h("span", { text: transferSub(transfer) }), actions)
+    ));
+  });
+  if (focusId && focusLabel) {
+    const row = Array.from(list.children).find(entry => entry.dataset.transferId === focusId);
+    const button = row && Array.from(row.querySelectorAll("button")).find(entry => entry.textContent === focusLabel);
+    if (button) button.focus({ preventScroll: true });
+  }
 }
 function sampleTransferRates(transfers) {
   const now = performance.now();
@@ -8804,12 +9023,24 @@ async function refreshStatusOnly() {
 function bindEvents() {
   document.querySelectorAll("#nav .nav-item").forEach((node) => {
     node.addEventListener("click", () => {
-      if (node.dataset.nav === "recent") navigateScope({ navMode: "recent", folder: "", tag: "", kind: "", sort: "added", dir: "desc" });
+      if (node.dataset.nav === "transfers") { openTransferCenter(); return; }
+      if (node.dataset.nav === "media") {
+        S.mediaKind = S.mediaKind || "video";
+        navigateScope({ navMode: "media", folder: "", tag: "", kind: S.mediaKind === "continue" ? "" : S.mediaKind,
+          watching: S.mediaKind === "continue", sort: "date", dir: "desc" });
+      } else if (node.dataset.nav === "recent") navigateScope({ navMode: "recent", folder: "", tag: "", kind: "", sort: "added", dir: "desc" });
       else if (node.dataset.nav === "continue") navigateScope({ navMode: "continue", folder: "", tag: "", kind: "", watching: true, sort: "date", dir: "desc" });
       else if (node.dataset.nav === "favorites") navigateScope({ navMode: "favorites", folder: "", tag: "", kind: "", sort: "date", dir: "desc" });
       else if (node.dataset.nav === "hidden") navigateScope({ navMode: "hidden", folder: "", tag: "", kind: "", sort: "date", dir: "desc" });
       else if (node.dataset.nav === "stars") navigateScope({ navMode: "stars", folder: "", tag: "", kind: "", q: "" });
       else navigateScope({ navMode: "all", folder: "", tag: "", kind: "", sort: "date", dir: "desc" });
+    });
+  });
+  document.querySelectorAll("#mediaSubnav [data-media-kind]").forEach((node) => {
+    node.addEventListener("click", () => {
+      S.mediaKind = node.dataset.mediaKind;
+      navigateScope({ navMode: "media", folder: "", tag: "", kind: S.mediaKind === "continue" ? "" : S.mediaKind,
+        watching: S.mediaKind === "continue", sort: "date", dir: "desc" });
     });
   });
   $("backBtn").addEventListener("click", goBack);
@@ -8819,6 +9050,7 @@ function bindEvents() {
     window.addEventListener(type, handleHistoryMouseButton, true);
   }
   $("previewToggle").addEventListener("click", togglePreview);
+  $("contentSearchBtn").addEventListener("click", openContentSearchDialog);
   $("searchInput").addEventListener("input", debounce(() => {
     S.q = $("searchInput").value.trim();
     updateBreadcrumb();
@@ -9033,6 +9265,15 @@ function bindEvents() {
   $("loadMoreBtn").addEventListener("click", loadMore);
   $("transferClose").addEventListener("click", () => { $("transferBar").hidden = true; syncTransferHeight(); });
   $("transferToggle").addEventListener("click", toggleTransfers);
+  $("transferCenterClose").addEventListener("click", closeTransferCenter);
+  $("transferCenterFilter").addEventListener("change", () => {
+    S.transferCenterFilter = $("transferCenterFilter").value;
+    renderTransferCenter();
+  });
+  $("transferCenterSearch").addEventListener("input", debounce(() => {
+    S.transferCenterQuery = $("transferCenterSearch").value.trim();
+    renderTransferCenter();
+  }, 120));
   $("moreBtn").addEventListener("click", promptSettings);
   $("quitBtn").addEventListener("click", confirmQuit);
   $("serverChip").addEventListener("click", showServerDetails);
@@ -9318,6 +9559,7 @@ function handleKeydown(event) {
       return;
     }
     if (!$("modalRoot").hidden) { closeModal(); event.preventDefault(); return; }
+    if (!$("transferCenter").hidden) { closeTransferCenter(); event.preventDefault(); return; }
     if (!$("viewerOverlay").hidden) {
       if (VIEWER.gallery && VIEWER.gallery.fulled) { VIEWER.gallery.exit(); event.preventDefault(); return; }
       closeViewer(); event.preventDefault(); return;

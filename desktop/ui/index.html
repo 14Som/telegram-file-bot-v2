@@ -103,6 +103,16 @@
             <span class="nav-label">Hidden</span>
             <span class="nav-count" id="countHidden"></span>
           </button>
+          <button class="nav-item nav-feature" data-nav="media">
+            <span class="nav-icon" data-icon="play"></span>
+            <span class="nav-label">Media</span>
+            <span class="nav-count" id="countMedia"></span>
+          </button>
+          <button class="nav-item nav-feature" data-nav="transfers">
+            <span class="nav-icon" data-icon="download"></span>
+            <span class="nav-label">Transfers</span>
+            <span class="nav-count" id="countTransfers"></span>
+          </button>
         </nav>
 
         <div class="side-heading">
@@ -152,11 +162,12 @@
           <div class="breadcrumb" id="breadcrumb"></div>
           <div class="toolbar-spacer"></div>
           <div class="toolbar-tools">
-            <label class="searchbox">
+            <div class="searchbox">
               <span class="search-icon" aria-hidden="true"></span>
-              <input id="searchInput" type="search" placeholder="Search files and stars" autocomplete="off" spellcheck="false">
+              <input id="searchInput" aria-label="Search files and stars" type="search" placeholder="Search files and stars" autocomplete="off" spellcheck="false">
               <kbd>Ctrl F</kbd>
-            </label>
+              <button class="icon-btn content-search-btn" id="contentSearchBtn" type="button" title="Search inside indexed documents" aria-label="Search inside indexed documents">Aa</button>
+            </div>
             <select class="select" id="kindSelect" title="Filter by type" aria-label="Filter by type">
               <option value="">All types</option>
             </select>
@@ -179,6 +190,14 @@
               <button data-view="tiles" title="Large icons"></button>
             </div>
           </div>
+        </div>
+        <div class="media-subnav" id="mediaSubnav" hidden role="tablist" aria-label="Media library">
+          <div class="media-subnav-title"><strong>Media library</strong></div>
+          <button type="button" data-media-kind="video" role="tab">Videos <span></span></button>
+          <button type="button" data-media-kind="audio" role="tab">Music <span></span></button>
+          <button type="button" data-media-kind="image" role="tab">Photos <span></span></button>
+          <button type="button" data-media-kind="document" role="tab">Books &amp; documents <span></span></button>
+          <button type="button" data-media-kind="continue" role="tab">Continue <span></span></button>
         </div>
 
         <div class="content" id="content">
@@ -278,6 +297,20 @@
             <button class="icon-btn small" id="transferClose" title="Hide transfers" aria-label="Hide transfers"></button>
           </div>
           <div class="transfer-list" id="transferList"></div>
+        </section>
+        <section class="transfer-center" id="transferCenter" hidden aria-label="Transfer center">
+          <div class="transfer-center-head">
+            <div><h2>Transfer center</h2><p>Monitor every upload and download without leaving your library.</p></div>
+            <button class="icon-btn" id="transferCenterClose" type="button" title="Close transfer center" aria-label="Close transfer center">×</button>
+          </div>
+          <div class="transfer-center-summary" id="transferCenterSummary"></div>
+          <div class="transfer-center-tools">
+            <input id="transferCenterSearch" type="search" placeholder="Search transfers" aria-label="Search transfers">
+            <select id="transferCenterFilter" aria-label="Filter transfers">
+              <option value="all">All transfers</option><option value="active">Active</option><option value="paused">Paused</option><option value="completed">Completed</option><option value="failed">Failed</option><option value="cancelled">Cancelled</option>
+            </select>
+          </div>
+          <div class="transfer-center-list" id="transferCenterList"></div>
         </section>
       </main>
 

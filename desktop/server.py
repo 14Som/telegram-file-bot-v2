@@ -3,6 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
+import zipfile
+import tempfile
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 import base64
 import json
 import logging
@@ -81,7 +89,7 @@ log = logging.getLogger("tfe.server")
 
 QUIT = threading.Event()
 COOKIE = "tfe_session"
-APP_VERSION = "2.6.43"
+APP_VERSION = "2.6.44"
 # The Android build extracts the interface next to its writable data and runs
 # the same server there; the desktop EXE keeps using the bundled copy.
 UI_DIR = Path(
@@ -528,6 +536,8 @@ def _telegram_link(item: Dict[str, Any], vault: Optional[Dict[str, Any]]) -> Opt
 
 def public_item(item: Dict[str, Any], vault: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     data = {key: item.get(key) for key in PUBLIC_ITEM_KEYS if key in item}
+    if "snippet" in item:
+        data["snippet"] = item.get("snippet")
     data["favorite"] = bool(item.get("favorite"))
     data["has_thumb"] = bool(item.get("has_thumb"))
     data["tag_list"] = (item.get("tags") or "").split()
@@ -921,6 +931,7 @@ async def lifespan(app: FastAPI):
     state.bot_db = appconfig.PROJECT_DIR / "data" / "files.db"
     state.last_activity = time.time()
     state.tasks: Set[asyncio.Task] = set()
+    state.content_job = {"state": "idle", "done": 0, "total": 0, "error": ""}
     state.merge_jobs: Dict[str, Dict[str, Any]] = {}
     state.vault_restore: Dict[str, Any] = {}
     state.vault_saved_at = 0.0
@@ -3260,6 +3271,253 @@ async def tag_meta(body: TagMetaBody, request: Request):
         raise TGError(str(exc))
     return {"tags": state.catalog.tags(_chat_id(state))[:120]}
 
+
+class ContentIndexBody(BaseModel):
+    force: bool = False
+
+
+def _visual_hash(data: bytes) -> str:
+    if Image is None: return ""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image = image.convert("L").resize((9, 8))
+            pixels = list(image.getdata())
+            return "".join("1" if pixels[y * 9 + x] > pixels[y * 9 + x + 1] else "0" for y in range(8) for x in range(8))
+    except Exception:
+        return ""
+
+def _windows_ocr(data: bytes, name: str) -> tuple[str, str]:
+    if os.name != "nt": return "", "unavailable"
+    script = Path(__file__).with_name("ocr_windows.ps1")
+    if not script.exists(): return "", "unavailable"
+    suffix = Path(name or "image.png").suffix or ".png"
+    path = None
+    try:
+        fd, path = tempfile.mkstemp(suffix=suffix); os.close(fd); Path(path).write_bytes(data)
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(script), path],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0: return "", (result.stderr.strip() or "unavailable")[:240]
+        return result.stdout.strip(), "ready"
+    except Exception as exc:
+        return "", str(exc)[:240]
+    finally:
+        if path:
+            try: os.unlink(path)
+            except OSError: pass
+
+CONTENT_CAPTURE_LIMIT = 64 * 1024 * 1024
+CONTENT_TEXT_LIMIT = 2_000_000
+CONTENT_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff", ".tif"}
+CONTENT_TEXT_EXTS = {".txt", ".md", ".csv", ".html", ".htm", ".xml", ".json",
+                     ".srt", ".vtt", ".log", ".docx", ".epub", ".pdf"}
+
+
+def _content_text(name: str, data: bytes) -> str:
+    ext = Path(name or "").suffix.lower()
+    if ext in {".docx", ".epub"}:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            chunks, remaining = [], CONTENT_TEXT_LIMIT * 4
+            for info in archive.infolist():
+                if not ((ext == ".docx" and info.filename == "word/document.xml") or
+                        (ext == ".epub" and info.filename.endswith((".html", ".xhtml", ".htm")))):
+                    continue
+                with archive.open(info) as entry:
+                    chunk = entry.read(remaining)
+                chunks.append(chunk)
+                remaining -= len(chunk)
+                if remaining <= 0 or len(chunks) >= 80:
+                    break
+            raw = b"\n".join(chunks).decode("utf-8", "replace")
+            return re.sub(r"<[^>]+>", " ", raw)[:CONTENT_TEXT_LIMIT]
+    if ext == ".pdf":
+        from pypdf import PdfReader
+        parts, remaining = [], CONTENT_TEXT_LIMIT
+        for index, page in enumerate(PdfReader(io.BytesIO(data)).pages):
+            if index >= 200 or remaining <= 0:
+                break
+            text = (page.extract_text() or "")[:remaining]
+            parts.append(text)
+            remaining -= len(text)
+        return "\n".join(parts)
+    if ext in CONTENT_TEXT_EXTS:
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return data.decode("utf-16", "replace")[:CONTENT_TEXT_LIMIT]
+        return data.decode("utf-8-sig", "replace")[:CONTENT_TEXT_LIMIT]
+    return ""
+
+
+def _extract_index_content(item: Dict[str, Any], raw: bytes) -> Tuple[str, str, str]:
+    name = item.get("name", "")
+    ext = Path(name).suffix.lower()
+    image = item.get("kind") == "image" or ext in CONTENT_IMAGE_EXTS
+    if image:
+        visual_hash = _visual_hash(raw)
+        try:
+            if Image is None:
+                return "", visual_hash, "Image processing unavailable"
+            with Image.open(io.BytesIO(raw)) as source:
+                source.thumbnail((4096, 4096))
+                converted = io.BytesIO()
+                source.convert("RGB").save(converted, format="PNG")
+            content, status = _windows_ocr(converted.getvalue(), "image.png")
+            return content[:CONTENT_TEXT_LIMIT], visual_hash, "" if status == "ready" else "OCR unavailable: " + status
+        except Exception as exc:
+            return "", visual_hash, str(exc)[:240]
+    try:
+        return _content_text(name, raw), "", ""
+    except Exception as exc:
+        return "", "", str(exc)[:240]
+
+
+def _check_content_scope(state: Any, chat_id: int) -> None:
+    if state.locked or _chat_id(state) != chat_id:
+        raise asyncio.CancelledError()
+
+
+async def _index_content(state: Any, chat_id: int, force: bool, job: Dict[str, Any]) -> None:
+    try:
+        items, offset = [], 0
+        while True:
+            _check_content_scope(state, chat_id)
+            rows = await run_in_threadpool(state.catalog.list, chat_id=chat_id, limit=500,
+                                           offset=offset, sort="date")
+            page = rows.get("items", [])
+            items.extend(page)
+            if len(page) < 500:
+                break
+            offset += len(page)
+        job["total"] = len(items)
+        for item in items:
+            _check_content_scope(state, chat_id)
+            identity = (item.get("message_id") or 0, item.get("doc_id") or 0, item.get("size") or 0)
+            try:
+                if not force and await run_in_threadpool(state.catalog.content_current, item, chat_id):
+                    job["done"] += 1
+                    continue
+                if item.get("part_num", 0):
+                    await run_in_threadpool(state.catalog.put_content, item["id"], chat_id,
+                                            "", "", "ready", "Split archive excluded", *identity)
+                    job["done"] += 1
+                    continue
+                message, size, _ = await state.service.media_info(item)
+                size = int(size)
+                if size <= 0:
+                    raise ValueError("File size unavailable")
+                if identity[2] and int(identity[2]) != size:
+                    raise ValueError("File size changed; refresh the library")
+                digest, captured, received = hashlib.sha256(), bytearray(), 0
+                ext = Path(item.get("name") or "").suffix.lower()
+                wants_content = ext in CONTENT_TEXT_EXTS or ext in CONTENT_IMAGE_EXTS or item.get("kind") == "image"
+                async for chunk in state.service.stream_chunks(message, 0, size):
+                    _check_content_scope(state, chat_id)
+                    received += len(chunk)
+                    if received > size:
+                        raise ValueError("Received more data than expected")
+                    digest.update(chunk)
+                    if wants_content and size <= CONTENT_CAPTURE_LIMIT:
+                        captured.extend(chunk)
+                if received != size:
+                    raise ValueError(f"Incomplete file: received {received} of {size} bytes")
+                content, visual_hash, error = "", "", ""
+                if captured:
+                    content, visual_hash, error = await run_in_threadpool(_extract_index_content, item, bytes(captured))
+                elif wants_content:
+                    error = "Content exceeds the 64 MiB extraction limit"
+                _check_content_scope(state, chat_id)
+                await run_in_threadpool(state.catalog.put_content, item["id"], chat_id,
+                                        digest.hexdigest(), content, "ready", error, *identity, visual_hash)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await run_in_threadpool(state.catalog.put_content, item["id"], chat_id,
+                                        "", "", "error", str(exc)[:240], *identity)
+            job["done"] += 1
+        job["state"] = "ready"
+    except asyncio.CancelledError:
+        job["state"] = "cancelled"
+    except Exception as exc:
+        job.update(state="error", error=str(exc)[:240])
+
+
+def _content_job_for(state: Any, chat_id: Optional[int]) -> Dict[str, Any]:
+    job = getattr(state, "content_job", {})
+    if job.get("chat_id") == chat_id:
+        return job
+    return {"state": "idle", "done": 0, "total": 0, "error": ""}
+
+
+@app.get("/api/index/content")
+async def content_index_status(request: Request):
+    state = _state(request)
+    chat_id = _chat_id(state)
+    if chat_id is None:
+        return {"total": 0, "indexed": 0, "failed": 0, "state": "idle",
+                "job": _content_job_for(state, None)}
+    status = await run_in_threadpool(state.catalog.content_status, chat_id)
+    return {**status, "job": dict(_content_job_for(state, chat_id))}
+
+
+@app.post("/api/index/content")
+async def content_index_start(body: ContentIndexBody, request: Request):
+    state = _state(request)
+    chat_id = _chat_id(state)
+    if chat_id is None:
+        raise HTTPException(400, "Select a vault first.")
+    task = getattr(state, "content_task", None)
+    job = getattr(state, "content_job", {})
+    if task and not task.done():
+        if job.get("chat_id") == chat_id and job.get("state") == "running":
+            return {"job": dict(job)}
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    job = {"state": "running", "done": 0, "total": 0, "error": "", "chat_id": chat_id}
+    state.content_job = job
+    state.content_task = _spawn(state, _index_content(state, chat_id, body.force, job))
+    return {"job": dict(job)}
+
+
+@app.delete("/api/index/content")
+async def content_index_cancel(request: Request):
+    state = _state(request)
+    job = getattr(state, "content_job", {})
+    if job.get("chat_id") == _chat_id(state):
+        task = getattr(state, "content_task", None)
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            job["state"] = "cancelled"
+    return {"job": dict(_content_job_for(state, _chat_id(state)))}
+
+
+@app.get("/api/search/content")
+async def content_search(request: Request, q: str = Query(""), limit: int = Query(100, ge=1, le=500)):
+    state = _state(request)
+    items = await run_in_threadpool(state.catalog.content_search, _chat_id(state) or 0, q, limit)
+    vault = _vault(state.service.status())
+    return {"query": q, "items": [public_item(item, vault) for item in items], "status": await run_in_threadpool(state.catalog.content_status, _chat_id(state))}
+
+
+@app.get("/api/reports/duplicates/exact")
+async def exact_duplicate_report(request: Request, limit: int = Query(100, ge=1, le=500)):
+    state = _state(request)
+    report = await run_in_threadpool(state.catalog.fingerprint_duplicates, _chat_id(state) or 0, limit)
+    vault = _vault(state.service.status())
+    for group in report["groups"]:
+        group["items"] = [public_item(item, vault) for item in group["items"]]
+    return report
+
+@app.get("/api/reports/duplicates/visual")
+async def visual_duplicate_report(request: Request, threshold: int = Query(8, ge=0, le=32), limit: int = Query(100, ge=1, le=500)):
+    state = _state(request)
+    report = await run_in_threadpool(state.catalog.visual_duplicates, _chat_id(state) or 0, threshold, limit)
+    vault = _vault(state.service.status())
+    for group in report["groups"]:
+        group["items"] = [public_item(item, vault) for item in group["items"]]
+    return report
 
 @app.get("/api/reports/duplicates")
 async def duplicate_report(request: Request, limit: int = Query(100, ge=1, le=500)):

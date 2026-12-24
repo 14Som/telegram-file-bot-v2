@@ -37,6 +37,7 @@ datas = [
     (str(root / "desktop" / "ui"), "desktop/ui"),
     (str(root / "desktop" / "bin" / "7z.exe"), "desktop/bin"),
     (str(root / "desktop" / "bin" / "7z.dll"), "desktop/bin"),
+    (str(root / "desktop" / "ocr_windows.ps1"), "desktop"),
 ]
 binaries = collect_dynamic_libs("webview") + collect_dynamic_libs("pythonnet")
 
