@@ -6324,26 +6324,67 @@ function openContentSearchDialog() {
   const query = inputEl({ type: "search", placeholder: "Search inside indexed documents…", autocomplete: "off" });
   const status = h("p", { class: "modal-note", role: "status", text: "Checking index…" });
   const results = h("div", { class: "content-search-results" });
-  const progress = h("progress", { max: 1, value: 0, class: "content-index-progress", hidden: true });
+  const progress = h("progress", { max: 1, value: 0, class: "content-index-progress", hidden: true, "aria-label": "Index progress" });
+  const bytes = h("p", { class: "modal-note", hidden: true });
+  const warnings = h("p", { class: "modal-note", hidden: true });
+  const start = btn("Index / Retry", "btn primary", () => changeIndex("POST", { force: false }));
+  const pause = btn("Pause indexing", "btn", () => changeIndex("PATCH"));
+  const retry = btn("Retry failed files", "btn", () => changeIndex("POST", { retry_only: true }));
+  const rebuild = btn("Rebuild", "btn", () => changeIndex("POST", { force: true }));
+  const cancel = btn("Cancel indexing", "btn", () => changeIndex("DELETE"));
+  const controls = h("div", { class: "content-index-controls", hidden: true }, start, pause, retry, rebuild, cancel);
   let timer = null;
+  let statusVersion = 0;
   let searchVersion = 0;
+  let busy = false;
   const renderStatus = async () => {
+    const version = ++statusVersion;
     clearTimeout(timer);
     if (!status.isConnected) return;
     try {
       const data = await api("/api/index/content");
-      if (!status.isConnected) return;
+      if (version !== statusVersion || !status.isConnected) return;
       const job = data.job || {};
       const running = job.state === "running";
+      const paused = job.state === "paused";
+      const pauseLabel = {
+        vault_changed: "Paused on vault switch. Resumes when you return.",
+        manual: "Paused",
+        locked: "Paused when the app locked",
+        shutdown: "Paused when the app closed",
+        signed_out: "Paused when you signed out",
+        interrupted: "Interrupted. Resume to continue",
+      }[job.pause_reason] || "Paused";
       status.textContent = running
         ? `Indexing ${job.done || 0} of ${job.total || data.total || 0} files…`
-        : `${data.indexed || 0} of ${data.total || 0} files indexed${data.failed ? ` · ${data.failed} with unavailable content or errors` : ""}${job.state === "cancelled" ? " · Cancelled" : ""}`;
-      progress.hidden = !running;
-      progress.max = Math.max(1, job.total || data.total || 1);
-      progress.value = job.done || 0;
-      if (running) timer = setTimeout(renderStatus, 750);
+        : `${data.indexed || 0} of ${data.total || 0} files indexed${paused ? ` · ${pauseLabel}` : ""}${job.state === "cancelled" ? " · Cancelled" : ""}`;
       if (job.state === "error") status.textContent += ` · ${job.error || "Index failed"}`;
-    } catch (error) { status.textContent = error.message || "Index status unavailable."; }
+      const activeBytes = running || paused ? job.bytes_total : 0;
+      const totalBytes = Number(activeBytes || data.total_bytes || 0);
+      const completedBytes = activeBytes
+        ? Number(job.bytes_done || 0) + Number(job.bytes_current || 0)
+        : Number(data.indexed_bytes || 0);
+      bytes.hidden = !totalBytes;
+      bytes.textContent = `${fmtSize(completedBytes)} of ${fmtSize(totalBytes)} ${running ? "processed" : "indexed"}`;
+      progress.hidden = !running && !paused;
+      progress.max = Math.max(1, totalBytes || job.total || data.total || 1);
+      progress.value = Math.min(progress.max, totalBytes ? completedBytes : (job.done || data.indexed || 0));
+      const details = [];
+      if (data.retryable) details.push(plural(data.retryable, "file") + " failed to index");
+      if (data.warnings) details.push(plural(data.warnings, "file") + " with limited searchable content");
+      warnings.hidden = !details.length;
+      warnings.textContent = details.join(" · ");
+      controls.hidden = false;
+      start.hidden = running;
+      start.textContent = paused ? "Resume indexing" : "Index / Retry";
+      pause.hidden = !running;
+      retry.hidden = running || !data.retryable;
+      rebuild.hidden = running || paused;
+      cancel.hidden = !running && !paused;
+      if (running) timer = setTimeout(renderStatus, 750);
+    } catch (error) {
+      if (version === statusVersion && status.isConnected) status.textContent = error.message || "Index status unavailable.";
+    }
   };
   const renderResults = (items) => {
     results.replaceChildren(...(items.length ? items.map((item) => {
@@ -6362,24 +6403,26 @@ function openContentSearchDialog() {
       if (version === searchVersion && results.isConnected) renderResults(data.items || []);
     } catch (error) { toast(error.message || "Content search failed.", "error"); }
   };
-  const index = async (force) => {
+  async function changeIndex(method, body) {
+    if (busy) return;
+    busy = true;
+    for (const button of controls.children) button.disabled = true;
     try {
-      await api("/api/index/content", { method: "POST", body: { force } });
+      await api("/api/index/content", { method, body });
       await renderStatus();
-    } catch (error) { toast(error.message || "Indexing failed.", "error"); }
-  };
-  const cancel = async () => {
-    try { await api("/api/index/content", { method: "DELETE" }); await renderStatus(); }
-    catch (error) { toast(error.message || "Cancellation failed.", "error"); }
-  };
+    } catch (error) { toast(error.message || "Could not update indexing.", "error"); }
+    finally {
+      busy = false;
+      for (const button of controls.children) button.disabled = false;
+    }
+  }
   query.addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); run(); } });
   openModal({ title: "Search inside your vault", subtitle: "Documents, PDFs, books and local image OCR", wide: true,
     content: h("div", { class: "content-search-dialog" },
       h("div", { class: "content-search-row" }, query, btn("Search", "btn primary", run)),
-      status, progress, h("p", { class: "modal-note", text: "Indexing reads files from Telegram and stores searchable text and fingerprints locally. Large files over 64 MiB are fingerprinted only. The first scan can take time." }), results),
-    actions: [{ label: "Index / Retry", class: "primary", onClick: () => index(false) },
-      { label: "Rebuild", onClick: () => index(true) }, { label: "Cancel indexing", onClick: cancel },
-      { label: "Refresh", onClick: async () => { await renderStatus(); await run(); } }, { label: "Close", onClick: closeModal }] });
+      h("section", { class: "content-index-panel", "aria-label": "Indexing" }, status, bytes, progress, warnings, controls),
+      h("p", { class: "modal-note", text: "Indexing reads files from Telegram and stores searchable text and fingerprints locally. Large files over 64 MiB are fingerprinted only." }), results),
+    actions: [{ label: "Refresh", onClick: async () => { await renderStatus(); await run(); } }, { label: "Close", onClick: closeModal }] });
   renderStatus();
 }
 function openModal(options) {
@@ -6971,8 +7014,326 @@ function promptBatchRename() {
   run();
   input.focus();
 }
-async function promptDuplicates() {
-  let mode = "name";
+function libraryFolderInput(label, current, listId) {
+  const menu = h("datalist", { id: listId }, ...(S.nav.folders || []).map(folder => h("option", { value: folder.folder })));
+  const input = inputEl({ type: "text", value: current || "", placeholder: "Folder path", list: listId });
+  return { input, node: h("div", {}, field(label, input), menu) };
+}
+
+function revealLibraryItem(item) {
+  closeModal();
+  navigateScope({ navMode: "all", folder: item.folder || "", q: item.name, tag: "", kind: "" });
+}
+
+function promptFolderComparison(current = S.folder) {
+  const first = libraryFolderInput("Left folder", current, "compare-left-folders");
+  const second = libraryFolderInput("Right folder", "", "compare-right-folders");
+  const report = h("div", { class: "library-tool-list" });
+  const status = h("p", { class: "modal-note", role: "status" });
+  const actions = h("div", { class: "library-tool-actions" });
+  const selected = new Map();
+  const labels = { left_only: "Left only", right_only: "Right only", identical: "Identical", different: "Different", unverified: "Unverified", multiple: "Multiple copies" };
+  let applied = null;
+  let version = 0;
+  let busy = false;
+  const updateButtons = () => {
+    const sources = new Set(selected.values());
+    copyLeft.disabled = busy || !sources.has("right");
+    copyRight.disabled = busy || !sources.has("left");
+  };
+  async function load(offset = 0) {
+    const left = first.input.value.trim(), right = second.input.value.trim();
+    const loadVersion = ++version;
+    selected.clear();
+    updateButtons();
+    applied = null;
+    report.replaceChildren();
+    status.textContent = "Comparing…";
+    try {
+      const data = await api(`/api/library/compare?${new URLSearchParams({ left, right, offset })}`);
+      if (!report.isConnected || loadVersion !== version) return;
+      applied = data;
+      status.textContent = Object.entries(data.counts).map(([key, count]) => `${count} ${labels[key].toLowerCase()}`).join(" · ") || "Both folders are empty.";
+      for (const row of data.rows) {
+        const sideCell = (side) => {
+          const items = row[side];
+          if (!items.length) return h("span", { class: "muted", text: "—" });
+          const item = items[0];
+          const selectable = row.status === side + "_only" && !item.part_num;
+          const check = h("input", { type: "checkbox", "aria-label": `Select ${item.name} from ${side}` });
+          if (selectable) check.onchange = () => { if (check.checked) selected.set(item.id, side); else selected.delete(item.id); updateButtons(); };
+          return h("div", { class: "compare-file" }, selectable ? check : null,
+            btn(item.name, "link-btn", () => revealLibraryItem(item)), h("small", { text: items.length > 1 ? `${items.length} copies` : fmtSize(item.size) }));
+        };
+        report.append(h("div", { class: "compare-row" }, sideCell("left"), h("span", { class: `compare-state ${row.status}`, text: labels[row.status] }), sideCell("right")));
+      }
+      if (offset || offset + data.rows.length < data.total) {
+        report.append(h("div", { class: "library-tool-actions" },
+          offset ? btn("Previous", "btn", () => load(Math.max(0, offset - 100))) : null,
+          offset + data.rows.length < data.total ? btn("Next", "btn", () => load(offset + 100)) : null));
+      }
+    } catch (error) { if (loadVersion === version) status.textContent = error.message; }
+  }
+  async function copy(source) {
+    if (busy || !applied) return;
+    const ids = Array.from(selected).filter(([, side]) => side === source).map(([id]) => id);
+    if (!ids.length) return;
+    busy = true;
+    updateButtons();
+    try {
+      const body = { left: applied.left, right: applied.right, source, item_ids: ids };
+      const result = await api("/api/library/compare/copy", { method: "POST", body });
+      toast(`Copied ${plural(result.copied, "file")} to ${result.folder}.`, "success");
+      await Promise.all([loadNav(), loadItems({ reset: true })]);
+      if (report.isConnected) await load();
+    } catch (error) { toast(error.message, "error"); }
+    finally { busy = false; updateButtons(); }
+  }
+  const copyLeft = btn("Copy selected to left", "btn", () => copy("right"));
+  const copyRight = btn("Copy selected to right", "btn", () => copy("left"));
+  updateButtons();
+  actions.append(btn("Compare", "btn primary", () => load()), copyLeft, copyRight);
+  for (const input of [first.input, second.input]) input.addEventListener("input", () => {
+    version += 1;
+    applied = null;
+    selected.clear();
+    report.replaceChildren();
+    status.textContent = "";
+    updateButtons();
+  });
+  openModal({ title: "Compare folders", subtitle: "Compare direct contents in the current vault", wide: true,
+    content: h("div", { class: "library-tool" }, h("div", { class: "library-tool-grid" }, first.node, second.node), actions,
+      status, report, h("p", { class: "modal-note", text: "Copies use unused names. Existing files and split archives stay available for manual review." })),
+    actions: [{ label: "Close", onClick: closeModal }] });
+}
+
+async function promptFilingRules() {
+  const list = h("div", { class: "library-tool-list" });
+  const status = h("p", { class: "modal-note", role: "status", text: "Loading rules…" });
+  const sample = inputEl({ type: "text", placeholder: "Example filename", maxlength: "180" });
+  let revision = 0;
+  let rules = [];
+  let busy = false;
+  const save = btn("Save rules", "btn primary", async () => {
+    if (busy) return;
+    busy = true;
+    save.disabled = true;
+    try {
+      const data = await api("/api/library/rules", { method: "PUT", body: { revision, rules } });
+      revision = data.revision;
+      rules = data.rules;
+      status.textContent = "Rules saved.";
+      render();
+    } catch (error) { status.textContent = error.message; }
+    finally { busy = false; save.disabled = false; }
+  });
+  const add = btn("Add rule", "btn", () => {
+    if (rules.length >= 50 || busy) return;
+    rules.push({ label: "", enabled: true, contains: "", extension: "", kind: "", folder: "" });
+    render();
+    list.lastElementChild?.querySelector("input[type=text]")?.focus();
+  });
+  const render = () => {
+    list.replaceChildren();
+    if (!rules.length) list.append(h("p", { class: "modal-note", text: "No automatic filing rules yet." }));
+    rules.forEach((rule, i) => {
+      const text = (key, placeholder) => {
+        const input = inputEl({ type: "text", value: rule[key], placeholder });
+        input.oninput = () => { rule[key] = input.value; };
+        return input;
+      };
+      const enabled = h("input", { type: "checkbox", checked: rule.enabled });
+      enabled.checked = rule.enabled;
+      enabled.onchange = () => { rule.enabled = enabled.checked; };
+      const kinds = ["", "document", "image", "video", "audio", "model", "cad", "voice", "other"];
+      const kind = h("select", { class: "select", "aria-label": "File type" },
+        ...kinds.map(value => h("option", { value, text: value || "Any type" })));
+      kind.value = rule.kind;
+      kind.onchange = () => { rule.kind = kind.value; };
+      const move = (delta) => {
+        if (i + delta < 0 || i + delta >= rules.length || busy) return;
+        [rules[i], rules[i + delta]] = [rules[i + delta], rules[i]];
+        render();
+      };
+      list.append(h("section", { class: "library-tool-card" },
+        h("div", { class: "library-tool-actions" }, h("label", { class: "library-tool-check" }, enabled, "Enabled"),
+          btn("Move up", "link-btn", () => move(-1)), btn("Move down", "link-btn", () => move(1)),
+          btn("Remove", "link-btn danger", () => { if (!busy) { rules.splice(i, 1); render(); } })),
+        h("div", { class: "library-tool-grid" },
+          field("Rule name", text("label", "Invoices")), field("Destination folder", text("folder", "Documents/Invoices")),
+          field("Name contains", text("contains", "invoice")), field("Extension", text("extension", "pdf")), field("File type", kind))));
+    });
+  };
+  openModal({ title: "Automatic filing rules", subtitle: "The first matching rule sets the folder for a root upload", wide: true,
+    content: h("div", { class: "library-tool" }, status, list, h("div", { class: "library-tool-actions" }, add, save),
+      h("div", { class: "library-tool-actions" }, sample, btn("Test saved rules", "btn", async () => {
+        try {
+          const result = await api(`/api/library/rules/preview?${new URLSearchParams({ name: sample.value })}`);
+          status.textContent = result.rule ? `${result.rule.label} → ${result.folder}` : `No rule matched. Default folder: ${result.folder}`;
+        } catch (error) { status.textContent = error.message; }
+      })),
+      h("p", { class: "modal-note", text: "Folder uploads and explicit destinations take priority. Automatic filing keeps both copies when names conflict." })),
+    actions: [{ label: "Close", onClick: closeModal }] });
+  try {
+    const data = await api("/api/library/rules");
+    if (!list.isConnected) return;
+    revision = data.revision;
+    rules = data.rules;
+    status.textContent = "";
+    render();
+  } catch (error) { status.textContent = error.message; }
+}
+
+function promptFileActivity() {
+  const list = h("div", { class: "library-tool-list" });
+  const status = h("p", { class: "modal-note", role: "status" });
+  async function load(before = 0, append = false) {
+    try {
+      const data = await api(`/api/library/activity?before=${before}`);
+      if (!list.isConnected) return;
+      if (!append) list.replaceChildren();
+      if (!append && !data.events.length) list.append(h("p", { text: "No recent file actions." }));
+      for (const event of data.events) {
+        const entry = event.items[0];
+        const undo = btn("Undo", "btn", async () => {
+          undo.disabled = true;
+          try {
+            const result = await api(`/api/library/activity/${event.id}/undo`, { method: "POST" });
+            status.textContent = result.warning || `Undid ${event.action.toLowerCase()}.`;
+            await Promise.all([loadNav(), loadItems({ reset: true })]);
+            await load();
+          } catch (error) { status.textContent = error.message; undo.disabled = false; }
+        });
+        const values = ["name", "folder", "tags"].filter(key => key in entry.after)
+          .map(key => `${entry.before[key] || "—"} → ${entry.after[key] || "—"}`);
+        list.append(h("div", { class: "library-tool-card library-tool-row" }, h("div", {},
+          h("strong", { text: event.action }), h("div", { text: event.items.length === 1 ? entry.name : plural(event.items.length, "file") }),
+          values.length ? h("small", { text: values.join(" · ") }) : null,
+          h("small", { text: fmtDate(event.created_at, true) })),
+          event.undone_at ? h("span", { class: "modal-note", text: "Undone" }) : undo));
+      }
+      if (data.next) {
+        const more = btn("More activity", "btn", () => { more.remove(); load(data.next, true); });
+        list.append(more);
+      }
+    } catch (error) { status.textContent = error.message; }
+  }
+  openModal({ title: "Activity and undo", subtitle: "Recent file changes in this vault", wide: true,
+    content: h("div", { class: "library-tool" }, status, list),
+    actions: [{ label: "Refresh", onClick: () => load() }, { label: "Close", onClick: closeModal }] });
+  load();
+}
+
+function promptLibraryAudit() {
+  const list = h("div", { class: "library-tool-list" });
+  const status = h("p", { class: "modal-note", role: "status" });
+  const kind = h("select", { class: "select", "aria-label": "Audit view" },
+    h("option", { value: "issues", text: "Index and archive issues" }), h("option", { value: "files", text: "All files" }));
+  const pages = h("div", { class: "library-tool-actions" });
+  const labels = { unindexed: "Unindexed", retryable: "Download failed", extraction: "Text unavailable", split: "Archive volume issue", file: "" };
+  let rowById = new Map();
+  let auditVersion = 0;
+  const verify = btn("Check this page in Telegram", "btn", async () => {
+    verify.disabled = true;
+    const version = auditVersion;
+    const current = rowById;
+    try {
+      const data = await api("/api/library/audit/verify", { method: "POST", body: { item_ids: Array.from(current.keys()) } });
+      if (version !== auditVersion || !list.isConnected) return;
+      data.rows.forEach(row => {
+        current.get(row.id).textContent = row.present ? "On Telegram" : "Missing from Telegram";
+      });
+      status.textContent = `Checked ${plural(data.rows.length, "file")} · ${data.rows.filter(row => !row.present).length} missing`;
+    } catch (error) { if (version === auditVersion) status.textContent = error.message; }
+    finally { if (version === auditVersion) verify.disabled = !rowById.size; }
+  });
+  async function load(offset = 0) {
+    const version = ++auditVersion;
+    rowById = new Map();
+    verify.disabled = true;
+    status.textContent = "Checking the local catalog…";
+    list.replaceChildren();
+    pages.replaceChildren();
+    try {
+      const data = await api(`/api/library/audit?category=${kind.value}&offset=${offset}`);
+      if (version !== auditVersion || !list.isConnected) return;
+      status.textContent = `${data.total} ${kind.value === "issues" ? "issues" : "files"}`;
+      for (const row of data.rows) {
+        const state = h("span", { class: "audit-state", text: labels[row.type] });
+        rowById.set(row.item.id, state);
+        list.append(h("div", { class: "library-tool-card library-tool-row" }, h("div", {},
+          btn(row.item.name, "link-btn", () => revealLibraryItem(row.item)),
+          h("small", { text: row.detail || row.item.folder || "" })), state));
+      }
+      verify.disabled = !rowById.size;
+      if (offset) pages.append(btn("Previous", "btn", () => load(Math.max(0, offset - 50))));
+      if (offset + data.rows.length < data.total) pages.append(btn("Next", "btn", () => load(offset + 50)));
+    } catch (error) { if (version === auditVersion) status.textContent = error.message; }
+  }
+  kind.onchange = () => load();
+  openModal({ title: "Library audit", subtitle: "Inspect indexing, split archives, and Telegram availability", wide: true,
+    content: h("div", { class: "library-tool" }, h("div", { class: "library-tool-actions" }, kind, verify), status, list, pages),
+    actions: [{ label: "Index and retry", onClick: openContentSearchDialog }, { label: "Close", onClick: closeModal }] });
+  load();
+}
+
+function reviewDuplicateGroup(group, mode, back) {
+  const entries = group.items.filter(item => !item.part_num);
+  const cards = h("div", { class: "library-tool-grid duplicate-review" });
+  const checked = new Set();
+  let keeper = null;
+  const status = h("p", { class: "modal-note", role: "status" });
+  const apply = btn("Hide selected copies", "btn primary", async () => {
+    if (!keeper || !checked.size) return;
+    apply.disabled = true;
+    try {
+      const data = await api("/api/library/duplicates/hide", {
+        method: "POST", body: { mode, keeper, item_ids: Array.from(checked) },
+      });
+      toast(`Hid ${data.hidden === 1 ? "1 copy" : `${data.hidden} copies`}. Restore from Activity or Hidden.`, "success");
+      await Promise.all([loadNav(), loadItems({ reset: true })]);
+      if (cards.isConnected) back();
+    } catch (error) { status.textContent = error.message; apply.disabled = false; }
+  });
+  apply.disabled = true;
+  const controls = new Map();
+  for (const item of entries) {
+    const keep = h("input", { type: "radio", name: "duplicate-keeper" });
+    const hide = h("input", { type: "checkbox", disabled: true });
+    controls.set(item.id, hide);
+    keep.onchange = () => {
+      keeper = item.id;
+      checked.delete(keeper);
+      for (const [id, control] of controls) {
+        control.disabled = id === keeper;
+        control.checked = checked.has(id);
+      }
+      apply.disabled = !checked.size;
+    };
+    hide.onchange = () => {
+      if (hide.checked) checked.add(item.id);
+      else checked.delete(item.id);
+      apply.disabled = !checked.size;
+    };
+    const thumb = item.thumb_url
+      ? h("img", { class: "duplicate-review-image", src: item.thumb_url, alt: "", loading: "lazy" })
+      : h("div", { class: "duplicate-review-image" }, fileIcon(item.kind));
+    cards.append(h("article", { class: "library-tool-card" }, thumb,
+      h("strong", { text: item.name, title: item.name }),
+      h("small", { text: `${item.folder || "—"} · ${fmtSize(item.size)} · ${fmtDate(item.tg_date || item.added_at, true)}` }),
+      h("div", { class: "library-tool-actions" },
+        h("label", { class: "library-tool-check" }, keep, "Keep"),
+        h("label", { class: "library-tool-check" }, hide, "Hide"),
+        btn("Open", "link-btn", () => { closeModal(); openViewerFor(item); }))));
+  }
+  openModal({ title: "Review duplicate copies", subtitle: group.name, wide: true,
+    content: h("div", { class: "library-tool" }, h("p", { class: "modal-note", text: "Choose the copy to keep, then select copies to hide. Hidden files can be restored." }),
+      status, cards, apply),
+    actions: [{ label: "Back to results", onClick: back }, { label: "Close", onClick: closeModal }] });
+}
+
+async function promptDuplicates(initialMode = "name") {
+  let mode = initialMode;
   let requestVersion = 0;
   const content = h("div", { class: "report" });
   const subtitle = h("p", { class: "modal-note" });
@@ -7004,7 +7365,9 @@ async function promptDuplicates() {
       }
       content.append(h("div", { class: "dupe-group" },
         h("div", { class: "dupe-head" }, h("strong", { text: group.name }),
-          h("span", { class: "dupe-meta", text: `${group.count} copies` })), rows));
+          h("span", { class: "dupe-meta", text: `${group.count} copies` }),
+          group.items.filter(item => !item.part_num).length > 1
+            ? btn("Review copies", "link-btn", () => reviewDuplicateGroup(group, mode, () => promptDuplicates(mode))) : null), rows));
     }
     subtitle.textContent = `${plural(report.group_count || 0, "group")}${report.wasted ? ` · about ${fmtSize(report.wasted)} could be freed` : ""}`;
   };
@@ -7952,6 +8315,7 @@ function openFolderMenu(event, folder) {
     { separator: true },
     { label: "Icon and note…", icon: "palette", onClick: () => promptFolderProperties(folder) },
     { label: "New subfolder…", icon: "folderPlus", onClick: () => promptNewFolder(folder.folder) },
+    { label: "Compare folder…", icon: "copy", onClick: () => promptFolderComparison(folder.folder) },
     { label: "Rename folder…", icon: "edit", onClick: () => promptRenameFolder(folder) },
     { separator: true },
     {
@@ -8051,10 +8415,13 @@ function promptSettings() {
   const sectionTools = h("div", { class: "settings-section" },
     h("h3", { text: "Library tools" }),
     h("div", { class: "settings-actions" },
-      btn("Duplicate files…", "btn", () => { closeModal(); promptDuplicates(); }),
+      btn("Compare folders…", "btn", () => promptFolderComparison()),
+      btn("Automatic filing rules…", "btn", promptFilingRules),
+      btn("Activity and undo…", "btn", promptFileActivity),
+      btn("Library audit…", "btn", promptLibraryAudit),
+      btn("Duplicate files…", "btn", () => promptDuplicates()),
       btn("Storage report…", "btn", () => { closeModal(); promptStorage(); })
-    ),
-    h("p", { class: "modal-note", text: "Duplicates are matched by name and size. The storage report breaks the vault down by file type and lists the largest files." })
+    )
   );
   const shortcuts = h("div", { class: "settings-section" },
     h("h3", { text: "Keyboard shortcuts" }),
@@ -8436,7 +8803,7 @@ function promptUploadConflicts(entries, folder, conflicts) {
       };
       keep.addEventListener("click", () => choose("keep"));
       replace.addEventListener("click", () => choose("replace"));
-      control = h("div", { class: "seg" }, keep, replace);
+      control = h("div", { class: "seg" }, keep, conflict.automatic ? null : replace);
     }
     list.append(
       h("div", { class: "upload-conflict" },
@@ -8451,7 +8818,7 @@ function promptUploadConflicts(entries, folder, conflicts) {
   const content = h("div", {},
     h("p", { class: "modal-note", text: `${plural(conflicts.length, "file")} already ${conflicts.length === 1 ? "exists" : "exist"} in this folder. Choose what to do with ${conflicts.length === 1 ? "it" : "each one"}.` }),
     list,
-    h("p", { class: "modal-note", text: "Keep both saves the new copy as “Name (1).ext”. Replace uploads the new copy and then removes the old one." })
+    h("p", { class: "modal-note", text: "Keep both adds a number to the new filename. Automatic filing keeps existing files. Where available, Replace uploads the new copy and then removes the old one." })
   );
   openModal({
     title: "Files already exist",

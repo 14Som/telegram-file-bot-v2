@@ -1869,14 +1869,17 @@ class TelegramService:
         for value in ids:
             self._message_cache.pop(value, None)
 
-    async def copy_messages(self, message_ids: List[int]) -> List[Dict[str, Any]]:
+    async def copy_messages(self, message_ids: List[int], expected_chat: Optional[int] = None) -> List[Dict[str, Any]]:
         client = self._require_ready()
         if self._vault is None:
             await self._resolve_vault()
-        chat_id = int(self._entity.id)
+        entity = self._entity
+        chat_id = int(entity.id)
+        if expected_chat is not None and chat_id != expected_chat:
+            raise TGError("Vault changed. Compare the folders again.")
         try:
             forwarded = await client.forward_messages(
-                self._entity, [int(value) for value in message_ids], from_peer=self._entity
+                entity, [int(value) for value in message_ids], from_peer=entity
             )
         except Exception as exc:
             raise TGError(friendly_error(exc))
@@ -1886,6 +1889,18 @@ class TelegramService:
             if info is not None:
                 copied.append(info)
         return copied
+
+    async def verify_messages(self, chat_id: int, message_ids: List[int]) -> Set[int]:
+        client = self._require_ready()
+        entity = self._entity
+        if entity is None or int(entity.id) != chat_id:
+            raise TGError("Vault changed. Run the check again.")
+        try:
+            found = await client.get_messages(entity, ids=message_ids)
+        except Exception as exc:
+            raise TGError(friendly_error(exc))
+        return {int(message.id) for message in found or []
+                if message is not None and not isinstance(message, types.MessageEmpty)}
 
     # ----------------------------------------------------------------- upload
     def new_transfer(self, name: str, size: int, client: str = "") -> str:

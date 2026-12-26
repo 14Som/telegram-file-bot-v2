@@ -29,9 +29,9 @@ import uuid
 import webbrowser
 import zlib
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Set, Tuple
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -47,6 +47,7 @@ from . import (
     downloadjobs,
     filetypes,
     iteminfo,
+    librarytools,
     mediatools,
     movielookup,
     playback,
@@ -89,7 +90,7 @@ log = logging.getLogger("tfe.server")
 
 QUIT = threading.Event()
 COOKIE = "tfe_session"
-APP_VERSION = "2.6.44"
+APP_VERSION = "2.6.45"
 # The Android build extracts the interface next to its writable data and runs
 # the same server there; the desktop EXE keeps using the bundled copy.
 UI_DIR = Path(
@@ -261,7 +262,7 @@ CSP = (
 PUBLIC_ITEM_KEYS = (
     "id", "message_id", "name", "kind", "kind_label", "mime", "size", "width",
     "height", "duration", "folder", "tags", "favorite", "caption", "note",
-    "tg_date", "added_at", "hidden", "has_thumb", "thumb_version", "play_pos",
+    "tg_date", "added_at", "hidden", "has_thumb", "thumb_version", "play_pos", "part_num",
 )
 
 
@@ -840,7 +841,7 @@ def _rename_parts(
     """Rename every volume of a split set, keeping its numbering intact."""
     part = parse_part_name(item.get("name") or "")
     if part is None:
-        return state.catalog.rename(item["id"], name)
+        return state.catalog.rename(item["id"], name, activity="Rename file")
     wanted = parse_part_name(name)
     base = clean_name(wanted["base"] if wanted else name, "")
     if not base:
@@ -931,7 +932,9 @@ async def lifespan(app: FastAPI):
     state.bot_db = appconfig.PROJECT_DIR / "data" / "files.db"
     state.last_activity = time.time()
     state.tasks: Set[asyncio.Task] = set()
-    state.content_job = {"state": "idle", "done": 0, "total": 0, "error": ""}
+    state.content_gate = asyncio.Lock()
+    state.content_task = None
+    state.content_active = None
     state.merge_jobs: Dict[str, Dict[str, Any]] = {}
     state.vault_restore: Dict[str, Any] = {}
     state.vault_saved_at = 0.0
@@ -1005,6 +1008,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         _stop_thumb_warm(state)
+        await _hold_content_index(state, "shutdown")
         for task in list(state.tasks):
             task.cancel()
         try:
@@ -1221,6 +1225,7 @@ async def lock_now(request: Request):
     state.session_pin = ""
     thumbcrypt.lock()
     _stop_thumb_warm(state)
+    await _hold_content_index(state, "locked")
     return {"locked": True}
 
 
@@ -2105,6 +2110,10 @@ async def _after_vault_change(state: Any) -> Dict[str, Any]:
     chat_id = _chat_id(state)
     if chat_id is not None:
         await run_in_threadpool(state.catalog.adopt_unscoped_folders, chat_id)
+    try:
+        await _content_vault_changed(state)
+    except Exception:
+        log.exception("Could not update the content index after changing vaults")
     _spawn(state, _sync_and_snapshot(state))
     _start_thumb_warm(state)
     await asyncio.sleep(0)
@@ -2217,6 +2226,7 @@ async def logout(request: Request):
                     "sign-out was cancelled. Check the connection and try again."
                 ),
             ) from exc
+    await _hold_content_index(state, "signed_out")
     payload = await service.logout()
     # The sign-in screen must be reachable without the PIN; the PIN itself
     # stays set and locks the app again on the next launch.
@@ -2472,13 +2482,13 @@ async def patch_item(item_id: int, body: ItemPatch, request: Request):
         folder = clean_folder_path(body.folder, "")
         if not folder:
             raise TGError("Choose or type a folder name.")
-        item = await run_in_threadpool(state.catalog.move, item_id, folder)
+        item = await run_in_threadpool(state.catalog.move, item_id, folder, activity="Move file")
         if item is not None and state.service.is_bot_vault():
             Catalog.sync_to_bot(
                 state.bot_db, item["message_id"], category=folder.lower()
             )
     if body.tags is not None:
-        item = await run_in_threadpool(state.catalog.set_tags, item_id, body.tags)
+        item = await run_in_threadpool(state.catalog.set_tags, item_id, body.tags, activity="Edit tags")
         if item is not None and state.service.is_bot_vault():
             Catalog.sync_to_bot(state.bot_db, item["message_id"], tags=item["tags"])
     if body.favorite is not None:
@@ -2491,7 +2501,8 @@ async def patch_item(item_id: int, body: ItemPatch, request: Request):
             )
     if body.hidden is not None:
         item = await run_in_threadpool(
-            state.catalog.update, item_id, hidden=1 if body.hidden else 0
+            state.catalog.update, item_id, hidden=1 if body.hidden else 0,
+            activity="Hide file" if body.hidden else "Restore file"
         )
     if body.note is not None:
         item = await run_in_threadpool(state.catalog.set_note, item_id, body.note)
@@ -3274,6 +3285,7 @@ async def tag_meta(body: TagMetaBody, request: Request):
 
 class ContentIndexBody(BaseModel):
     force: bool = False
+    retry_only: bool = False
 
 
 def _visual_hash(data: bytes) -> str:
@@ -3374,123 +3386,238 @@ def _extract_index_content(item: Dict[str, Any], raw: bytes) -> Tuple[str, str, 
 
 
 def _check_content_scope(state: Any, chat_id: int) -> None:
-    if state.locked or _chat_id(state) != chat_id:
+    if state.locked or _chat_id(state) != chat_id or not state.service.status().get("authorized"):
         raise asyncio.CancelledError()
 
 
-async def _index_content(state: Any, chat_id: int, force: bool, job: Dict[str, Any]) -> None:
+def _content_gate(state: Any) -> asyncio.Lock:
+    if not hasattr(state, "content_gate"):
+        state.content_gate = asyncio.Lock()
+    return state.content_gate
+
+
+def _running_content_task(state: Any) -> Optional[asyncio.Task]:
+    task = getattr(state, "content_task", None)
+    return task if task and not task.done() else None
+
+
+async def _commit_index_entry(state: Any, *entry: Any) -> None:
+    # A pause must drain an in-flight SQLite write before a resumed job reads the cache.
+    write = asyncio.create_task(run_in_threadpool(state.catalog.put_content, *entry))
     try:
-        items, offset = [], 0
-        while True:
-            _check_content_scope(state, chat_id)
-            rows = await run_in_threadpool(state.catalog.list, chat_id=chat_id, limit=500,
-                                           offset=offset, sort="date")
-            page = rows.get("items", [])
-            items.extend(page)
-            if len(page) < 500:
-                break
-            offset += len(page)
-        job["total"] = len(items)
+        await asyncio.shield(write)
+    except asyncio.CancelledError:
+        await write
+        raise
+
+
+async def _index_content(state: Any, job: Dict[str, Any]) -> None:
+    chat_id = job["chat_id"]
+    started = job["started"]
+    mode = job["mode"]
+    try:
+        _check_content_scope(state, chat_id)
+        items = await run_in_threadpool(
+            state.catalog.content_scan_items, chat_id, started if mode == "retry" else ""
+        )
+        job.update(done=0, total=len(items), bytes_done=0, bytes_current=0,
+                   bytes_total=sum(int(item.get("size") or 0) for item in items if not item.get("part_num")))
         for item in items:
             _check_content_scope(state, chat_id)
-            identity = (item.get("message_id") or 0, item.get("doc_id") or 0, item.get("size") or 0)
+            scan_status = item.get("scan_status")
+            scanned_this_job = (item.get("scan_time") or "") >= started
+            size = int(item.get("size") or 0)
+            if scanned_this_job or (mode == "scan" and scan_status == "ready"):
+                if item.get("scan_hash"):
+                    job["bytes_done"] += size
+                job["done"] += 1
+                continue
+
+            identity = (item.get("message_id") or 0, item.get("doc_id") or 0, size)
+            entry = (item["id"], chat_id)
             try:
-                if not force and await run_in_threadpool(state.catalog.content_current, item, chat_id):
+                if item.get("part_num"):
+                    await _commit_index_entry(state, *entry, "", "", "ready", "Split archive excluded", *identity)
                     job["done"] += 1
                     continue
-                if item.get("part_num", 0):
-                    await run_in_threadpool(state.catalog.put_content, item["id"], chat_id,
-                                            "", "", "ready", "Split archive excluded", *identity)
-                    job["done"] += 1
-                    continue
-                message, size, _ = await state.service.media_info(item)
-                size = int(size)
-                if size <= 0:
+                message, remote_size, _ = await state.service.media_info(item)
+                _check_content_scope(state, chat_id)
+                remote_size = int(remote_size)
+                if remote_size <= 0:
                     raise ValueError("File size unavailable")
-                if identity[2] and int(identity[2]) != size:
+                if size and size != remote_size:
                     raise ValueError("File size changed; refresh the library")
+                job["bytes_total"] += remote_size - size
                 digest, captured, received = hashlib.sha256(), bytearray(), 0
                 ext = Path(item.get("name") or "").suffix.lower()
                 wants_content = ext in CONTENT_TEXT_EXTS or ext in CONTENT_IMAGE_EXTS or item.get("kind") == "image"
-                async for chunk in state.service.stream_chunks(message, 0, size):
+                async for chunk in state.service.stream_chunks(message, 0, remote_size):
                     _check_content_scope(state, chat_id)
                     received += len(chunk)
-                    if received > size:
+                    if received > remote_size:
                         raise ValueError("Received more data than expected")
+                    job["bytes_current"] = received
                     digest.update(chunk)
-                    if wants_content and size <= CONTENT_CAPTURE_LIMIT:
+                    if wants_content and remote_size <= CONTENT_CAPTURE_LIMIT:
                         captured.extend(chunk)
-                if received != size:
-                    raise ValueError(f"Incomplete file: received {received} of {size} bytes")
+                if received != remote_size:
+                    raise ValueError(f"Incomplete file: received {received} of {remote_size} bytes")
                 content, visual_hash, error = "", "", ""
                 if captured:
                     content, visual_hash, error = await run_in_threadpool(_extract_index_content, item, bytes(captured))
                 elif wants_content:
                     error = "Content exceeds the 64 MiB extraction limit"
                 _check_content_scope(state, chat_id)
-                await run_in_threadpool(state.catalog.put_content, item["id"], chat_id,
-                                        digest.hexdigest(), content, "ready", error, *identity, visual_hash)
+                await _commit_index_entry(state, *entry, digest.hexdigest(), content, "ready", error, *identity, visual_hash)
+                job["bytes_done"] += received
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                await run_in_threadpool(state.catalog.put_content, item["id"], chat_id,
-                                        "", "", "error", str(exc)[:240], *identity)
+                _check_content_scope(state, chat_id)
+                await _commit_index_entry(state, *entry, "", "", "error", str(exc)[:240], *identity)
+            finally:
+                job["bytes_current"] = 0
             job["done"] += 1
-        job["state"] = "ready"
+        job.update(state="ready", pause_reason="")
     except asyncio.CancelledError:
-        job["state"] = "cancelled"
+        if job["state"] == "running":
+            reason = "locked" if state.locked else "vault_changed" if _chat_id(state) != chat_id else "interrupted"
+            job.update(state="paused", pause_reason=reason)
     except Exception as exc:
         job.update(state="error", error=str(exc)[:240])
+    finally:
+        job["bytes_current"] = 0
+        await run_in_threadpool(state.catalog.save_content_job, dict(job))
 
 
-def _content_job_for(state: Any, chat_id: Optional[int]) -> Dict[str, Any]:
-    job = getattr(state, "content_job", {})
-    if job.get("chat_id") == chat_id:
-        return job
-    return {"state": "idle", "done": 0, "total": 0, "error": ""}
+async def _content_job_for(state: Any, chat_id: Optional[int]) -> Dict[str, Any]:
+    active = getattr(state, "content_active", None)
+    if active and active["chat_id"] == chat_id and _running_content_task(state):
+        return dict(active)
+    job = await run_in_threadpool(state.catalog.content_job, chat_id) if chat_id is not None else None
+    if not job:
+        return {"state": "idle", "done": 0, "total": 0, "error": ""}
+    if job["state"] == "running":
+        # A saved running job without a live worker came from an earlier app session.
+        job.update(state="paused", pause_reason="interrupted", bytes_current=0, bytes_total=0)
+    return job
+
+
+async def _stop_content_index(state: Any, job_state: str, reason: str) -> None:
+    task = _running_content_task(state)
+    if not task:
+        return
+    job = state.content_active
+    if job["state"] != "running":
+        await task
+        return
+    job.update(state=job_state, pause_reason=reason)
+    task.cancel()
+    result, = await asyncio.gather(task, return_exceptions=True)
+    if isinstance(result, asyncio.CancelledError):
+        # The worker could have been cancelled before entering its try/finally.
+        job["bytes_current"] = 0
+        await run_in_threadpool(state.catalog.save_content_job, dict(job))
+    elif isinstance(result, Exception):
+        raise result
+
+
+async def _hold_content_index(state: Any, reason: str) -> None:
+    try:
+        async with _content_gate(state):
+            await _stop_content_index(state, "paused", reason)
+    except Exception:
+        log.exception("Could not save the content index checkpoint")
+
+
+async def _start_content_job(state: Any, job: Dict[str, Any]) -> Dict[str, Any]:
+    job.update(state="running", pause_reason="", error="", bytes_current=0)
+    await run_in_threadpool(state.catalog.save_content_job, dict(job))
+    if state.locked or _chat_id(state) != job["chat_id"] or not state.service.status().get("authorized"):
+        reason = "locked" if state.locked else "vault_changed"
+        job.update(state="paused", pause_reason=reason)
+        await run_in_threadpool(state.catalog.save_content_job, dict(job))
+        return dict(job)
+    state.content_active = job
+    state.content_task = _spawn(state, _index_content(state, job))
+    return dict(job)
+
+
+async def _content_vault_changed(state: Any) -> None:
+    async with _content_gate(state):
+        chat_id = _chat_id(state)
+        if _running_content_task(state):
+            if state.content_active["chat_id"] == chat_id:
+                return
+            await _stop_content_index(state, "paused", "vault_changed")
+        if state.locked or chat_id is None:
+            return
+        job = await _content_job_for(state, chat_id)
+        if job["state"] == "paused" and job.get("pause_reason") == "vault_changed":
+            await _start_content_job(state, job)
 
 
 @app.get("/api/index/content")
 async def content_index_status(request: Request):
     state = _state(request)
     chat_id = _chat_id(state)
+    job = await _content_job_for(state, chat_id)
     if chat_id is None:
-        return {"total": 0, "indexed": 0, "failed": 0, "state": "idle",
-                "job": _content_job_for(state, None)}
+        return {"total": 0, "indexed": 0, "failed": 0, "retryable": 0, "warnings": 0,
+                "total_bytes": 0, "indexed_bytes": 0, "state": "idle", "job": job}
     status = await run_in_threadpool(state.catalog.content_status, chat_id)
-    return {**status, "job": dict(_content_job_for(state, chat_id))}
+    if _chat_id(state) != chat_id:
+        raise HTTPException(409, "Vault changed. Refresh the index status.")
+    return {**status, "job": job}
 
 
 @app.post("/api/index/content")
 async def content_index_start(body: ContentIndexBody, request: Request):
     state = _state(request)
     chat_id = _chat_id(state)
-    if chat_id is None:
-        raise HTTPException(400, "Select a vault first.")
-    task = getattr(state, "content_task", None)
-    job = getattr(state, "content_job", {})
-    if task and not task.done():
-        if job.get("chat_id") == chat_id and job.get("state") == "running":
-            return {"job": dict(job)}
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-    job = {"state": "running", "done": 0, "total": 0, "error": "", "chat_id": chat_id}
-    state.content_job = job
-    state.content_task = _spawn(state, _index_content(state, chat_id, body.force, job))
-    return {"job": dict(job)}
+    if chat_id is None or not state.service.status().get("authorized"):
+        raise HTTPException(400, "Connect to a vault first.")
+    async with _content_gate(state):
+        if _chat_id(state) != chat_id:
+            raise HTTPException(409, "Vault changed. Try again.")
+        if _running_content_task(state):
+            if state.content_active["chat_id"] == chat_id and state.content_active["state"] == "running":
+                return {"job": dict(state.content_active)}
+            await _stop_content_index(state, "paused", "vault_changed")
+        job = await _content_job_for(state, chat_id)
+        if job["state"] != "paused" or body.force or body.retry_only:
+            job = {
+                "chat_id": chat_id, "mode": "rebuild" if body.force else "retry" if body.retry_only else "scan",
+                "started": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f"),
+                "done": 0, "total": 0, "bytes_done": 0, "bytes_total": 0,
+            }
+        return {"job": await _start_content_job(state, job)}
+
+
+async def _interrupt_content_job(request: Request, cancel: bool):
+    state = _state(request)
+    chat_id = _chat_id(state)
+    async with _content_gate(state):
+        if _chat_id(state) != chat_id:
+            raise HTTPException(409, "Vault changed. Try again.")
+        job = await _content_job_for(state, chat_id)
+        if _running_content_task(state) and state.content_active["chat_id"] == chat_id:
+            await _stop_content_index(state, "cancelled" if cancel else "paused", "" if cancel else "manual")
+            job = dict(state.content_active)
+        elif cancel and job["state"] == "paused":
+            job.update(state="cancelled", pause_reason="")
+            await run_in_threadpool(state.catalog.save_content_job, job)
+        return {"job": job}
+
+
+@app.patch("/api/index/content")
+async def content_index_pause(request: Request):
+    return await _interrupt_content_job(request, cancel=False)
 
 
 @app.delete("/api/index/content")
 async def content_index_cancel(request: Request):
-    state = _state(request)
-    job = getattr(state, "content_job", {})
-    if job.get("chat_id") == _chat_id(state):
-        task = getattr(state, "content_task", None)
-        if task and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            job["state"] = "cancelled"
-    return {"job": dict(_content_job_for(state, _chat_id(state)))}
+    return await _interrupt_content_job(request, cancel=True)
 
 
 @app.get("/api/search/content")
@@ -3770,8 +3897,8 @@ async def delete_item(item_id: int, request: Request, remote: bool = False):
             if state.service.is_bot_vault():
                 Catalog.clear_bot_vault(state.bot_db, target["message_id"])
         return {"deleted": True, "remote": True, "item_id": item_id}
-    for target in targets:
-        await run_in_threadpool(state.catalog.hide, target["id"])
+    await run_in_threadpool(state.catalog.hide_with_activity, item["chat_id"],
+                            [target["id"] for target in targets], "Hide file")
     return {"deleted": True, "remote": False, "item_id": item_id}
 
 
@@ -3904,9 +4031,9 @@ async def batch_delete(body: BatchDeleteBody, request: Request):
             await run_in_threadpool(state.catalog.delete, item["id"])
             if state.service.is_bot_vault():
                 Catalog.clear_bot_vault(state.bot_db, item["message_id"])
-    else:
-        for item in targets:
-            await run_in_threadpool(state.catalog.hide, item["id"])
+    elif targets:
+        await run_in_threadpool(state.catalog.hide_with_activity, targets[0]["chat_id"],
+                                [item["id"] for item in targets], "Hide selected files")
     return {"deleted": removed, "remote": body.remote}
 
 
@@ -3943,7 +4070,7 @@ async def batch_move(body: BatchMoveBody, request: Request):
     def apply() -> int:
         count = 0
         for item in items:
-            updated = state.catalog.move(item["id"], folder)
+            updated = state.catalog.move(item["id"], folder, activity="Move file")
             if updated is not None:
                 count += 1
                 if state.service.is_bot_vault():
@@ -3955,21 +4082,22 @@ async def batch_move(body: BatchMoveBody, request: Request):
     return {"moved": await run_in_threadpool(apply), "folder": folder}
 
 
-@app.post("/api/batch/copy")
-async def batch_copy(body: BatchCopyBody, request: Request):
-    state = _state(request)
-    folder = clean_folder_path(body.folder, "")
-    items = await _batch_items(state, body.item_ids)
+async def _copy_library_items(state: Any, chat_id: int, items: List[Dict[str, Any]], folder: str):
+    if not items:
+        return {"copied": 0, "folder": folder, "item_ids": []}
     if len(items) > 40:
         raise TGError("Copy up to 40 files at a time.")
     targets = await run_in_threadpool(_expand_parts, state, items)
-    copied = await state.service.copy_messages(
-        [item["message_id"] for item in targets]
-    )
+    if _chat_id(state) != chat_id or any(item["chat_id"] != chat_id for item in targets):
+        raise HTTPException(409, "Vault changed. Choose the files again.")
+    copied = await state.service.copy_messages([item["message_id"] for item in targets], expected_chat=chat_id)
 
     def apply() -> List[int]:
         created: List[int] = []
         for info in copied:
+            if info.get("chat_id") != chat_id:
+                log.error("Discarding a copy response for a different vault")
+                continue
             info["folder"] = folder
             info["folder_source"] = "user"
             created.append(state.catalog.upsert(info))
@@ -3977,6 +4105,14 @@ async def batch_copy(body: BatchCopyBody, request: Request):
 
     created = await run_in_threadpool(apply)
     return {"copied": len(created), "folder": folder, "item_ids": created}
+
+
+@app.post("/api/batch/copy")
+async def batch_copy(body: BatchCopyBody, request: Request):
+    state = _state(request)
+    folder = clean_folder_path(body.folder, "")
+    items = await _batch_items(state, body.item_ids)
+    return await _copy_library_items(state, _chat_id(state), items, folder)
 
 
 @app.get("/api/batch/info")
@@ -4003,6 +4139,244 @@ async def batch_download(request: Request, ids: str = Query("", max_length=4000)
             "Cache-Control": "no-store",
         },
     )
+
+
+# ---------------------------------------------------------------- library tools
+class CompareCopyBody(BatchIdsBody):
+    left: str
+    right: str
+    source: Literal["left", "right"]
+
+
+class FilingRuleBody(BaseModel):
+    label: str = ""
+    enabled: bool = True
+    contains: str = ""
+    extension: str = ""
+    kind: str = ""
+    folder: str
+
+
+class FilingRulesBody(BaseModel):
+    revision: int
+    rules: List[FilingRuleBody]
+
+
+class DuplicateCleanupBody(BatchIdsBody):
+    keeper: int
+    mode: Literal["name", "exact", "visual"]
+
+
+def _tools_scope(state: Any) -> int:
+    scope = _chat_id(state)
+    if scope is None or not state.service.status().get("authorized"):
+        raise HTTPException(400, "Connect to a vault first.")
+    return scope
+
+
+def _tools_vault(state: Any, chat_id: int) -> Dict[str, Any]:
+    status = state.service.status()
+    if _status_chat_id(status) != chat_id or state.locked:
+        raise HTTPException(409, "Vault changed. Refresh the tool and try again.")
+    return _vault(status)
+
+
+def _comparison_paths(left: str, right: str) -> Tuple[str, str]:
+    left, right = clean_folder_path(left, ""), clean_folder_path(right, "")
+    if not left or not right or left.casefold() == right.casefold():
+        raise HTTPException(400, "Choose two different folders.")
+    return left, right
+
+
+@app.get("/api/library/compare")
+async def library_compare(request: Request, left: str, right: str,
+                          offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=250)):
+    state = _state(request)
+    chat_id = _tools_scope(state)
+    left, right = _comparison_paths(left, right)
+    items = await run_in_threadpool(state.catalog.folder_comparison_items, chat_id, left, right)
+    rows = librarytools.compare_folders(items, left)
+    counts: Dict[str, int] = {}
+    for row in rows:
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+    vault = _tools_vault(state, chat_id)
+    page = rows[offset:offset + limit]
+    for row in page:
+        for side in ("left", "right"):
+            row[side] = [public_item(item, vault) for item in row[side]]
+    return {"left": left, "right": right, "rows": page, "counts": counts, "total": len(rows)}
+
+
+@app.post("/api/library/compare/copy")
+async def library_compare_copy(body: CompareCopyBody, request: Request):
+    state = _state(request)
+    chat_id = _tools_scope(state)
+    left, right = _comparison_paths(body.left, body.right)
+    if not hasattr(state, "comparison_copy_lock"):
+        state.comparison_copy_lock = asyncio.Lock()
+    async with state.comparison_copy_lock:
+        _tools_vault(state, chat_id)
+        items = await run_in_threadpool(state.catalog.folder_comparison_items, chat_id, left, right)
+        rows = librarytools.compare_folders(items, left)
+        allowed = {row[body.source][0]["id"]: row[body.source][0] for row in rows
+                   if row["status"] == body.source + "_only" and not row[body.source][0].get("part_num")}
+        ids = list(dict.fromkeys(body.item_ids))
+        if not ids or not all(item_id in allowed for item_id in ids):
+            raise HTTPException(409, "The selected files are no longer safe to copy. Compare the folders again.")
+        target = right if body.source == "left" else left
+        return await _copy_library_items(state, chat_id, [allowed[item_id] for item_id in ids], target)
+
+
+@app.get("/api/library/rules")
+async def list_filing_rules(request: Request):
+    state = _state(request)
+    chat_id = _tools_scope(state)
+    data = await run_in_threadpool(state.catalog.filing_rules, chat_id)
+    _tools_vault(state, chat_id)
+    return data
+
+
+@app.put("/api/library/rules")
+async def save_filing_rules(body: FilingRulesBody, request: Request):
+    state = _state(request)
+    chat_id = _tools_scope(state)
+    if len(body.rules) > 50:
+        raise HTTPException(400, "Save up to 50 filing rules per vault.")
+    rules = []
+    for rule in body.rules:
+        folder = clean_folder_path(rule.folder, "")
+        contains, extension, kind = rule.contains.strip()[:180], rule.extension.strip().lower().lstrip("."), rule.kind.strip().lower()
+        if not folder or not (contains or extension or kind):
+            raise HTTPException(400, "Each rule needs a match condition and a destination folder.")
+        if (extension and not re.fullmatch(r"[a-z0-9][a-z0-9_+-]{0,15}", extension)) or (kind and kind not in KIND_LABELS):
+            raise HTTPException(400, "Choose a valid file type or extension.")
+        rules.append({"label": rule.label.strip()[:80] or folder, "contains": contains, "extension": extension,
+                      "kind": kind, "folder": folder, "enabled": rule.enabled})
+    try:
+        return await run_in_threadpool(state.catalog.save_filing_rules, chat_id, body.revision, rules)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.get("/api/library/rules/preview")
+async def preview_filing_rules(request: Request, name: str = Query(..., max_length=180)):
+    state = _state(request)
+    chat_id = _tools_scope(state)
+    saved = await run_in_threadpool(state.catalog.filing_rules, chat_id)
+    _tools_vault(state, chat_id)
+    safe_name = clean_name(name, "")
+    match = librarytools.match_filing_rule(saved["rules"], safe_name)
+    return {"name": safe_name, "rule": match, "folder": _effective_upload_folder(safe_name, match["folder"] if match else "")}
+
+
+@app.get("/api/library/activity")
+async def library_activity(request: Request, before: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=100)):
+    state = _state(request)
+    chat_id = _tools_scope(state)
+    events = await run_in_threadpool(state.catalog.file_activity, chat_id, limit, before)
+    _tools_vault(state, chat_id)
+    return {"events": events, "next": events[-1]["id"] if len(events) == limit else 0}
+
+
+@app.post("/api/library/activity/{event_id}/undo")
+async def library_undo(event_id: int, request: Request):
+    state = _state(request)
+    chat_id = _tools_scope(state)
+    try:
+        entries = await run_in_threadpool(state.catalog.undo_file_activity, chat_id, event_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    warning = ""
+    for entry in entries:
+        fields = entry["before"]
+        try:
+            if _chat_id(state) != chat_id or state.locked:
+                raise TGError("Vault changed during undo.")
+            if state.service.is_bot_vault():
+                bot_fields = {}
+                for local, remote in (("name", "name"), ("folder", "category"), ("tags", "tags")):
+                    if local in fields:
+                        bot_fields[remote] = fields[local].lower() if local == "folder" else fields[local]
+                if bot_fields:
+                    await run_in_threadpool(Catalog.sync_to_bot, state.bot_db, entry["message_id"], **bot_fields)
+            if "name" in fields:
+                await state.service.edit_caption(entry["message_id"], fields["name"], chat_id)
+        except TGError:
+            warning = "Undone in the library. Telegram metadata could not be updated."
+    return {"undone": len(entries), "warning": warning}
+
+
+@app.get("/api/library/audit")
+async def library_audit(request: Request, category: Literal["issues", "files"] = "issues",
+                        offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
+    state = _state(request)
+    chat_id = _tools_scope(state)
+    items = await run_in_threadpool(state.catalog.content_scan_items, chat_id)
+    counts = {"retryable": 0, "extraction": 0, "unindexed": 0, "split": 0}
+    issues = []
+    if category == "files":
+        issues = [{"type": "file", "item": item, "detail": ""} for item in items]
+    else:
+        for item in items:
+            status = item.get("scan_status")
+            reason = item.get("scan_error")
+            if status == "error":
+                issue, detail = "retryable", reason or "File could not be read"
+            elif status == "ready" and reason and not item.get("part_num"):
+                issue, detail = "extraction", reason
+            elif not status and not item.get("part_num"):
+                issue, detail = "unindexed", "Run the content index to search inside this file."
+            else:
+                continue
+            counts[issue] += 1
+            issues.append({"type": issue, "item": item, "detail": detail})
+        volumes = await run_in_threadpool(state.catalog.split_audit_items, chat_id)
+        split = list(librarytools.split_issues(volumes))
+        counts["split"] = len(split)
+        issues = split + issues
+    vault = _tools_vault(state, chat_id)
+    page = issues[offset:offset + limit]
+    for issue in page:
+        issue["item"] = public_item(issue["item"], vault)
+    return {"rows": page, "counts": counts, "total": len(issues)}
+
+
+@app.post("/api/library/audit/verify")
+async def library_verify_messages(body: BatchIdsBody, request: Request):
+    state = _state(request)
+    chat_id = _tools_scope(state)
+    if len(body.item_ids) > 50:
+        raise HTTPException(400, "Check up to 50 files at a time.")
+    items = await _batch_items(state, body.item_ids)
+    _tools_vault(state, chat_id)
+    found = await state.service.verify_messages(chat_id, [item["message_id"] for item in items])
+    _tools_vault(state, chat_id)
+    return {"rows": [{"id": item["id"], "present": item["message_id"] in found} for item in items]}
+
+
+@app.post("/api/library/duplicates/hide")
+async def library_cleanup_duplicates(body: DuplicateCleanupBody, request: Request):
+    state = _state(request)
+    chat_id = _tools_scope(state)
+    ids = list(dict.fromkeys(body.item_ids))
+    if not ids or body.keeper in ids or len(ids) > 100:
+        raise HTTPException(400, "Choose one keeper and up to 100 copies to hide.")
+    report_fn = {"name": state.catalog.duplicates, "exact": state.catalog.fingerprint_duplicates,
+                 "visual": state.catalog.visual_duplicates}[body.mode]
+    report = await run_in_threadpool(report_fn, chat_id, limit=500)
+    group = next((group for group in report["groups"] if {body.keeper, *ids} <= {
+        item["id"] for item in group["items"] if not item.get("part_num")
+    }), None)
+    if group is None:
+        raise HTTPException(409, "The group changed or includes split archives. Refresh duplicate results.")
+    _tools_vault(state, chat_id)
+    expected = {item["id"]: (item["message_id"], item["doc_id"], item["size"]) for item in group["items"]}
+    try:
+        hidden = await run_in_threadpool(state.catalog.hide_with_activity, chat_id, ids, "Duplicate cleanup",
+                                         body.keeper, expected)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"hidden": hidden}
 
 
 # -------------------------------------------------------------------- uploads
@@ -4091,12 +4465,16 @@ async def check_upload(body: UploadCheckBody, request: Request):
     if not info["authorized"] or not info["vault"] or chat_id is None:
         raise TGError("Log in and choose your channel before uploading.")
     base_folder = clean_folder_path(body.folder, "")
+    rules = [] if base_folder or MOBILE else (await run_in_threadpool(state.catalog.filing_rules, chat_id))["rules"]
     seen: Set[str] = set()
     conflicts: List[Dict[str, Any]] = []
     for index, raw in enumerate(body.paths):
         name, _rel_dir, target_folder = _upload_target(
             base_folder, raw, f"File {index + 1}"
         )
+        matched = librarytools.match_filing_rule(rules, name) if not target_folder else None
+        if matched:
+            target_folder = matched["folder"]
         key = f"{target_folder.lower()}|{name.lower()}"
         if key in seen:
             conflicts.append(
@@ -4108,6 +4486,7 @@ async def check_upload(body: UploadCheckBody, request: Request):
                     "size": 0,
                     "parts": 0,
                     "batch": True,
+                    "automatic": matched is not None,
                 }
             )
             continue
@@ -4126,6 +4505,7 @@ async def check_upload(body: UploadCheckBody, request: Request):
                 "size": sum(int(row.get("size") or 0) for row in rows),
                 "parts": sum(1 for row in rows if int(row.get("part_num") or 0)),
                 "batch": False,
+                "automatic": matched is not None,
             }
         )
     return {"conflicts": conflicts}
@@ -4162,6 +4542,9 @@ async def upload(
     if not isinstance(decisions, list):
         decisions = []
     base_folder = clean_folder_path(folder, "")
+    rules = [] if base_folder or MOBILE or chat_id is None else (
+        await run_in_threadpool(state.catalog.filing_rules, chat_id)
+    )["rules"]
     client_id = re.sub(r"[^a-z0-9-]", "", (client or "").lower())[:64]
     batch = uuid.uuid4().hex
     batch_dir = appconfig.CACHE_DIR / "uploads" / batch
@@ -4177,6 +4560,16 @@ async def upload(
             decision = ""
             if index < len(decisions) and isinstance(decisions[index], str):
                 decision = decisions[index].strip().lower()
+            matched = librarytools.match_filing_rule(rules, name) if not target_folder else None
+            if matched:
+                target_folder = matched["folder"]
+                # Rule changes between preflight and upload cannot turn an explicit replace
+                # into remotely deleting a different folder's file.
+                conflicts = await run_in_threadpool(_conflict_rows, state.catalog, chat_id, name, target_folder)
+                if conflicts or name.lower() in reserved:
+                    decision = "keep"
+                elif decision == "replace":
+                    decision = ""
             entry: Dict[str, Any] = {"folder": target_folder}
             if chat_id is not None and decision == "keep":
                 name = await run_in_threadpool(

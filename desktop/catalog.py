@@ -140,6 +140,20 @@ CREATE TABLE IF NOT EXISTS tag_meta (
     grp TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (chat_id, tag)
 );
+CREATE TABLE IF NOT EXISTS filing_rules (
+    chat_id INTEGER PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    rules TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS file_activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    items TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    undone_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_file_activity_chat ON file_activity(chat_id, id DESC);
 CREATE TABLE IF NOT EXISTS sync_state (
     chat_id INTEGER PRIMARY KEY,
     last_message_id INTEGER NOT NULL DEFAULT 0,
@@ -1729,22 +1743,85 @@ class Catalog:
             join = self._content_join(conn)
             row = conn.execute(
                 "SELECT COUNT(*) total, SUM(c.status='ready') AS ready_count, "
-                "SUM(c.status='error' OR c.error<>'') failed" + join,
+                "SUM(c.status='error') AS retryable, "
+                "SUM(c.status='ready' AND c.error<>'') AS warnings, "
+                "SUM(CASE WHEN i.part_num=0 THEN i.size ELSE 0 END) AS total_bytes, "
+                "SUM(CASE WHEN c.status='ready' AND c.fingerprint<>'' "
+                "THEN i.size ELSE 0 END) AS indexed_bytes" + join,
                 (int(chat_id or 0),),
             ).fetchone()
-        total, indexed, failed = (int(row[key] or 0) for key in ("total", "ready_count", "failed"))
-        return {"total": total, "indexed": indexed, "failed": failed,
+        total, indexed, retryable, warnings, total_bytes, indexed_bytes = (
+            int(row[key] or 0) for key in
+            ("total", "ready_count", "retryable", "warnings", "total_bytes", "indexed_bytes")
+        )
+        return {"total": total, "indexed": indexed, "failed": retryable + warnings,
+                "retryable": retryable, "warnings": warnings,
+                "total_bytes": total_bytes, "indexed_bytes": indexed_bytes,
                 "state": "ready" if indexed == total else ("partial" if indexed else "idle")}
 
-    def content_current(self, item: Dict[str, Any], chat_id: int) -> bool:
+    def folder_comparison_items(self, chat_id: int, left: str, right: str) -> List[Dict[str, Any]]:
         with self.content_connect() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM content_index WHERE item_id=? AND chat_id=? "
-                "AND message_id=? AND doc_id=? AND size=? AND status='ready'",
-                (int(item["id"]), int(chat_id), int(item.get("message_id") or 0),
-                 int(item.get("doc_id") or 0), int(item.get("size") or 0)),
-            ).fetchone()
-        return row is not None
+            join = self._content_join(conn)
+            rows = conn.execute(
+                "SELECT i.*, c.fingerprint AS index_hash" + join +
+                "AND i.folder COLLATE NOCASE IN (?,?) ORDER BY i.name COLLATE NOCASE, i.id",
+                (chat_id, left, right),
+            ).fetchall()
+        return [row_to_dict(row) for row in rows]
+
+    def filing_rules(self, chat_id: int) -> Dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT revision,rules FROM filing_rules WHERE chat_id=?", (chat_id,)).fetchone()
+        return {"revision": row["revision"], "rules": json.loads(row["rules"])} if row else {"revision": 0, "rules": []}
+
+    def save_filing_rules(self, chat_id: int, revision: int, rules: List[Dict[str, Any]]) -> Dict[str, Any]:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT revision FROM filing_rules WHERE chat_id=?", (chat_id,)).fetchone()
+            current = row["revision"] if row else 0
+            if revision != current:
+                raise ValueError("Filing rules changed in another window. Refresh before saving.")
+            conn.execute(
+                "INSERT INTO filing_rules(chat_id,revision,rules) VALUES(?,?,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET revision=excluded.revision,rules=excluded.rules",
+                (chat_id, current + 1, json.dumps(rules)),
+            )
+        return {"revision": current + 1, "rules": rules}
+
+    def split_audit_items(self, chat_id: int) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM items WHERE chat_id=? AND hidden=0 AND part_num>0 "
+                "ORDER BY part_base,part_ext,part_num,id", (chat_id,),
+            ).fetchall()
+        return [row_to_dict(row) for row in rows]
+
+    def content_scan_items(self, chat_id: int, retry_since: str = "") -> List[Dict[str, Any]]:
+        with self.content_connect() as conn:
+            join = self._content_join(conn)
+            retry = "AND (c.status='error' OR c.indexed_at >= ?) " if retry_since else ""
+            params = (chat_id, retry_since) if retry_since else (chat_id,)
+            rows = conn.execute(
+                "SELECT i.*, c.status AS scan_status, c.indexed_at AS scan_time, "
+                "c.fingerprint AS scan_hash, c.error AS scan_error" + join + retry + "ORDER BY i.tg_date DESC, i.id DESC",
+                params,
+            ).fetchall()
+        return [row_to_dict(row) for row in rows]
+
+    def content_job(self, chat_id: int) -> Optional[Dict[str, Any]]:
+        with self.content_connect() as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS content_jobs (chat_id INTEGER PRIMARY KEY, job TEXT NOT NULL)")
+            row = conn.execute("SELECT job FROM content_jobs WHERE chat_id=?", (chat_id,)).fetchone()
+        return json.loads(row["job"]) if row is not None else None
+
+    def save_content_job(self, job: Dict[str, Any]) -> None:
+        with self.content_connect() as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS content_jobs (chat_id INTEGER PRIMARY KEY, job TEXT NOT NULL)")
+            conn.execute(
+                "INSERT INTO content_jobs(chat_id,job) VALUES(?,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET job=excluded.job",
+                (job["chat_id"], json.dumps(job)),
+            )
 
     def put_content(self, item_id: int, chat_id: int, fingerprint: str, content: str,
                     status: str = "ready", error: str = "", message_id: int = 0,
@@ -1752,14 +1829,15 @@ class Catalog:
         with self.content_connect() as conn:
             conn.execute(
                 "INSERT INTO content_index(item_id,chat_id,message_id,doc_id,size,fingerprint,"
-                "visual_hash,content,status,error,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,datetime('now')) "
+                "visual_hash,content,status,error,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(item_id) DO UPDATE SET chat_id=excluded.chat_id,"
                 "message_id=excluded.message_id,doc_id=excluded.doc_id,size=excluded.size,"
                 "fingerprint=excluded.fingerprint,visual_hash=excluded.visual_hash,"
                 "content=excluded.content,status=excluded.status,error=excluded.error,"
                 "indexed_at=excluded.indexed_at",
                 (int(item_id), int(chat_id), int(message_id or 0), int(doc_id or 0),
-                 int(size or 0), fingerprint or "", visual_hash or "", content or "", status, error or ""),
+                 int(size or 0), fingerprint or "", visual_hash or "", content or "", status,
+                 error or "", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")),
             )
 
     def content_search(self, chat_id: int, query: str, limit: int = 100) -> List[Dict[str, Any]]:
@@ -2179,7 +2257,95 @@ class Catalog:
             )
         return len(items) * len(stars)
 
-    def update(self, item_id: int, **fields: Any) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _activity_entry(row, updates):
+        changed = {key: value for key, value in updates.items() if row[key] != value}
+        if not changed:
+            return None
+        return {
+            "id": row["id"], "message_id": row["message_id"], "doc_id": row["doc_id"], "name": row["name"],
+            "before": {key: row[key] for key in changed}, "after": changed,
+        }
+
+    @staticmethod
+    def _add_activity(conn, chat_id: int, action: str, entries: List[Dict[str, Any]]) -> None:
+        if not entries:
+            return
+        conn.execute(
+            "INSERT INTO file_activity(chat_id,action,items) VALUES(?,?,?)",
+            (chat_id, action, json.dumps(entries)),
+        )
+        conn.execute(
+            "DELETE FROM file_activity WHERE chat_id=? AND id < COALESCE(("
+            "SELECT id FROM file_activity WHERE chat_id=? ORDER BY id DESC LIMIT 1 OFFSET 499"
+            "),0)", (chat_id, chat_id),
+        )
+
+    def file_activity(self, chat_id: int, limit: int, before: int) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            where = "chat_id=? AND id<?" if before else "chat_id=?"
+            params = (chat_id, before, limit) if before else (chat_id, limit)
+            rows = conn.execute(
+                f"SELECT * FROM file_activity WHERE {where} ORDER BY id DESC LIMIT ?", params,
+            ).fetchall()
+        return [dict(row, items=json.loads(row["items"])) for row in rows]
+
+    def hide_with_activity(self, chat_id: int, item_ids: List[int], action: str,
+                           keeper_id: Optional[int] = None,
+                           expected: Optional[Dict[int, Tuple[Any, ...]]] = None) -> int:
+        def unchanged(row, item_id):
+            return expected is None or expected.get(item_id) == (row["message_id"], row["doc_id"], row["size"])
+
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if keeper_id is not None:
+                keeper = conn.execute(
+                    "SELECT * FROM items WHERE chat_id=? AND id=? AND hidden=0", (chat_id, keeper_id),
+                ).fetchone()
+                if not keeper or keeper_id in item_ids or not unchanged(keeper, keeper_id):
+                    raise ValueError("The selected keeper is no longer available.")
+            entries = []
+            for item_id in dict.fromkeys(item_ids):
+                row = conn.execute("SELECT * FROM items WHERE chat_id=? AND id=?", (chat_id, item_id)).fetchone()
+                if row is None or (keeper_id is not None and row["hidden"]) or not unchanged(row, item_id):
+                    raise ValueError("One or more files are no longer available. Refresh and try again.")
+                entry = self._activity_entry(row, {"hidden": 1})
+                if entry:
+                    entries.append(entry)
+            for entry in entries:
+                conn.execute("UPDATE items SET hidden=1 WHERE id=?", (entry["id"],))
+            self._add_activity(conn, chat_id, action, entries)
+        return len(entries)
+
+    def undo_file_activity(self, chat_id: int, event_id: int) -> List[Dict[str, Any]]:
+        allowed = {"name", "name_source", "folder", "folder_source", "tags", "tags_source",
+                   "favorite", "fav_source", "hidden", "note", "part_base", "part_ext", "part_num"}
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            event = conn.execute(
+                "SELECT * FROM file_activity WHERE chat_id=? AND id=? AND undone_at IS NULL",
+                (chat_id, event_id),
+            ).fetchone()
+            if not event:
+                raise ValueError("This action was already undone or is unavailable in this vault.")
+            entries = json.loads(event["items"])
+            for entry in entries:
+                row = conn.execute("SELECT * FROM items WHERE id=? AND chat_id=?", (entry["id"], chat_id)).fetchone()
+                # Compare identity and affected fields so later edits are never overwritten.
+                if (not row or row["message_id"] != entry["message_id"] or row["doc_id"] != entry["doc_id"]
+                    or not set(entry["after"]) <= allowed
+                    or set(entry["after"]) != set(entry["before"])
+                    or any(row[key] != value for key, value in entry["after"].items())):
+                    raise ValueError("A file changed after this action. Its current values were kept.")
+            for entry in entries:
+                fields = entry["before"]
+                assignments = ", ".join(f"{key}=?" for key in fields)
+                conn.execute(f"UPDATE items SET {assignments} WHERE id=? AND chat_id=?",
+                             (*fields.values(), entry["id"], chat_id))
+            conn.execute("UPDATE file_activity SET undone_at=datetime('now') WHERE id=?", (event_id,))
+        return entries
+
+    def update(self, item_id: int, *, activity: str = "", **fields: Any) -> Optional[Dict[str, Any]]:
         allowed = {
             "name", "folder", "tags", "favorite", "hidden", "caption", "note",
             "name_source", "folder_source", "tags_source", "fav_source",
@@ -2192,18 +2358,27 @@ class Catalog:
             return self.get(item_id)
         assignments = ", ".join(f"{key} = ?" for key in updates)
         with self.connect() as conn:
+            if activity:
+                conn.execute("BEGIN IMMEDIATE")
+                before = conn.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
+                if before is None:
+                    return None
+                entry = self._activity_entry(before, updates)
+                if entry:
+                    self._add_activity(conn, before["chat_id"], activity, [entry])
             conn.execute(
                 f"UPDATE items SET {assignments} WHERE id = ?",
                 (*updates.values(), item_id),
             )
         return self.get(item_id)
 
-    def rename(self, item_id: int, name: str) -> Optional[Dict[str, Any]]:
+    def rename(self, item_id: int, name: str, *, activity: str = "") -> Optional[Dict[str, Any]]:
         clean = clean_name(name)
         part = parse_part_name(clean)
         return self.update(
             item_id,
             name=clean,
+            activity=activity,
             name_source="user",
             part_base=part["base"].lower() if part else "",
             part_ext=part["ext"] if part else "",
@@ -2224,19 +2399,19 @@ class Catalog:
             ).fetchall()
         return [row_to_dict(row) for row in rows]
 
-    def move(self, item_id: int, folder: str) -> Optional[Dict[str, Any]]:
+    def move(self, item_id: int, folder: str, *, activity: str = "") -> Optional[Dict[str, Any]]:
         folder = clean_folder_path(folder, "Other")
         item = self.get(item_id)
         if item is not None:
             self.create_folder(folder, item.get("chat_id"))
-        return self.update(item_id, folder=folder, folder_source="user")
+        return self.update(item_id, folder=folder, folder_source="user", activity=activity)
 
     def set_note(self, item_id: int, note: str) -> Optional[Dict[str, Any]]:
         return self.update(item_id, note=str(note or "").strip()[:4000])
 
-    def set_tags(self, item_id: int, tags: str) -> Optional[Dict[str, Any]]:
+    def set_tags(self, item_id: int, tags: str, *, activity: str = "") -> Optional[Dict[str, Any]]:
         return self.update(
-            item_id, tags=normalize_tags(tags), tags_source="user"
+            item_id, tags=normalize_tags(tags), tags_source="user", activity=activity
         )
 
     def set_favorite(self, item_id: int, favorite: bool) -> Optional[Dict[str, Any]]:

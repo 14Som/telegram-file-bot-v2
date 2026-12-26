@@ -16,6 +16,14 @@ the bot runs on the cloud server by itself. That is the same on every PC. The ti
 shows **Server online** while the server's bot is checking in (it updates every minute);
 click the chip for the last heartbeat, bot version and the file count it indexes.
 
+## Windows downloads
+
+- [2.6.43 stable](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.43) includes the original installer, standalone executable, and Android APK.
+- [2.6.44 Windows preview](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.44) adds content search with OCR, duplicate reports, the transfer center, and the media library.
+- [2.6.45 Windows preview](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.45) adds the indexing queue and the new file management tools.
+
+Use [all releases](https://github.com/14Som/telegram-file-bot-v2/releases) to pick an older build.
+
 ## Quick start (Windows)
 
 1. Download `TelegramFileExplorerSetup.exe` from
