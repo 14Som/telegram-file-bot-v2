@@ -108,6 +108,10 @@
             <span class="nav-label">Media</span>
             <span class="nav-count" id="countMedia"></span>
           </button>
+          <button class="nav-item nav-feature" data-nav="two-pane">
+            <span class="nav-icon" data-icon="copy"></span>
+            <span class="nav-label">Two-pane explorer</span>
+          </button>
           <button class="nav-item nav-feature" data-nav="transfers">
             <span class="nav-icon" data-icon="download"></span>
             <span class="nav-label">Transfers</span>
@@ -297,6 +301,17 @@
             <button class="icon-btn small" id="transferClose" title="Hide transfers" aria-label="Hide transfers"></button>
           </div>
           <div class="transfer-list" id="transferList"></div>
+        </section>
+        <section class="two-pane-explorer" id="twoPaneExplorer" hidden aria-label="Two-pane explorer">
+          <header class="two-pane-header">
+            <h2>Two-pane explorer</h2>
+            <div class="two-pane-header-actions">
+              <button class="btn" id="twoPaneRefresh" type="button">Refresh panes</button>
+              <button class="icon-btn" id="twoPaneClose" type="button" aria-label="Close two-pane explorer" title="Close two-pane explorer">×</button>
+            </div>
+          </header>
+          <div class="two-pane-grid" id="twoPaneGrid"></div>
+          <div class="two-pane-status" id="twoPaneStatus" role="status"></div>
         </section>
         <section class="transfer-center" id="transferCenter" hidden aria-label="Transfer center">
           <div class="transfer-center-head">

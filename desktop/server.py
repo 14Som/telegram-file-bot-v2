@@ -90,7 +90,7 @@ log = logging.getLogger("tfe.server")
 
 QUIT = threading.Event()
 COOKIE = "tfe_session"
-APP_VERSION = "2.6.45"
+APP_VERSION = "2.6.46"
 # The Android build extracts the interface next to its writable data and runs
 # the same server there; the desktop EXE keeps using the bundled copy.
 UI_DIR = Path(
@@ -4148,6 +4148,13 @@ class CompareCopyBody(BatchIdsBody):
     source: Literal["left", "right"]
 
 
+class PaneTransferBody(BatchIdsBody):
+    source: str
+    destination: str
+    operation: Literal["copy", "move"]
+    vault_id: str
+
+
 class FilingRuleBody(BaseModel):
     label: str = ""
     enabled: bool = True
@@ -4225,6 +4232,40 @@ async def library_compare_copy(body: CompareCopyBody, request: Request):
             raise HTTPException(409, "The selected files are no longer safe to copy. Compare the folders again.")
         target = right if body.source == "left" else left
         return await _copy_library_items(state, chat_id, [allowed[item_id] for item_id in ids], target)
+
+
+@app.post("/api/library/panes/transfer")
+async def library_pane_transfer(body: PaneTransferBody, request: Request):
+    state = _state(request)
+    chat_id = _tools_scope(state)
+    source, destination = _comparison_paths(body.source, body.destination)
+    if not hasattr(state, "comparison_copy_lock"):
+        state.comparison_copy_lock = asyncio.Lock()
+    async with state.comparison_copy_lock:
+        vault = _tools_vault(state, chat_id)
+        if str(vault.get("id")) != body.vault_id:
+            raise HTTPException(409, "Vault changed. Open the two-pane explorer again.")
+        move = body.operation == "move"
+        try:
+            items = await run_in_threadpool(
+                state.catalog.transfer_folder_files, chat_id, source, destination, body.item_ids, move=move
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not move:
+            return await _copy_library_items(state, chat_id, items, destination)
+        warning = ""
+        if _chat_id(state) == chat_id and state.service.is_bot_vault():
+            try:
+                for item in items:
+                    await run_in_threadpool(
+                        Catalog.sync_to_bot, state.bot_db, item["message_id"], category=destination.lower()
+                    )
+            except Exception:
+                log.exception("Two-pane move could not update bot metadata")
+                warning = "Files moved in the library. The storage bot could not be updated."
+        return {"moved": len(items), "folder": destination,
+                "item_ids": [item["id"] for item in items], "warning": warning}
 
 
 @app.get("/api/library/rules")

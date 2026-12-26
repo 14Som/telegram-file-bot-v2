@@ -932,6 +932,8 @@ async function loadVaults(refresh) {
 function resetVaultView() {
   closeViewer();
   $("transferCenter").hidden = true;
+  closeTwoPaneExplorer(false);
+  TWO_PANE = null;
   S.mediaKind = "";
   S.selection.clear();
   S.selectionAnchor = null;
@@ -1354,6 +1356,7 @@ function restoreLockView() {
 }
 
 function showLock() {
+  closeTwoPaneExplorer(false);
   restoreLockView();
   $("lockOverlay").hidden = false;
   hideLogin();
@@ -1826,6 +1829,7 @@ function maybePromptPinSetup() {
 
 /* ---------------------------------------------------------------- login */
 function showLogin() {
+  closeTwoPaneExplorer(false);
   $("loginOverlay").hidden = false;
   renderLogin();
 }
@@ -2518,8 +2522,9 @@ function renderSidebar() {
   if (bar && bar.parentElement) bar.parentElement.hidden = true;
 
   document.querySelectorAll("#nav .nav-item").forEach((node) => {
-    const centerOpen = !$("transferCenter").hidden;
-    const active = centerOpen ? node.dataset.nav === "transfers" :
+    const workspace = !$("twoPaneExplorer").hidden ? "two-pane" :
+      !$("transferCenter").hidden ? "transfers" : "";
+    const active = workspace ? node.dataset.nav === workspace :
       !S.folder && !S.tag && !S.collection && node.dataset.nav === S.navMode;
     node.classList.toggle("active", active);
   });
@@ -3441,6 +3446,7 @@ function syncMediaView() {
   updateViewButtons();
 }
 function setScope(scope, pushHistory) {
+  closeTwoPaneExplorer(false);
   if (!$("transferCenter").hidden) $("transferCenter").hidden = true;
   const previous = { navMode: S.navMode, folder: S.folder, tag: S.tag, kind: S.kind, favorite: S.favorite, starId: S.starId };
   S.navMode = scope.navMode !== undefined ? scope.navMode : "all";
@@ -3508,6 +3514,7 @@ function handleHistoryMouseButton(event) {
   if (event.button !== 3 && event.button !== 4) return;
   event.preventDefault();
   if (event.type !== "mousedown") return;
+  if (!$("twoPaneExplorer").hidden) return;
   if (!$("lockOverlay").hidden || !$("loginOverlay").hidden) return;
   if (event.button === 4) {
     goForward();
@@ -9099,6 +9106,243 @@ function renderTransfers() {
   $("countTransfers").textContent = active ? String(active) : "";
   renderTransferCenter();
 }
+let TWO_PANE = null;
+
+function openTwoPaneExplorer() {
+  if (!ready()) return;
+  const vaultId = String(S.status?.vault?.id || "");
+  if (!vaultId) return;
+  if (!TWO_PANE || TWO_PANE.vaultId !== vaultId) {
+    TWO_PANE = { vaultId, busy: false, panes: [] };
+    TWO_PANE.panes = [
+      createExplorerPane(TWO_PANE, "left", S.folder || ""),
+      createExplorerPane(TWO_PANE, "right", ""),
+    ];
+  }
+  const navigation = $("twoPaneExplorer");
+  $("transferCenter").hidden = true;
+  navigation.hidden = false;
+  navigation.closest(".shell").classList.add("two-pane-open");
+  for (const node of navigation.parentElement.children) {
+    if (node !== navigation) node.inert = true;
+  }
+  $("twoPaneGrid").replaceChildren(...TWO_PANE.panes.map(pane => pane.element));
+  $("twoPaneStatus").textContent = "";
+  renderSidebar();
+  for (const pane of TWO_PANE.panes) loadExplorerPane(TWO_PANE, pane);
+  TWO_PANE.panes[0].picker.focus();
+}
+
+function closeTwoPaneExplorer(restoreFocus = true) {
+  const workspace = $("twoPaneExplorer");
+  if (!workspace || workspace.hidden) return;
+  workspace.hidden = true;
+  $("twoPaneGrid").replaceChildren();
+  workspace.closest(".shell").classList.remove("two-pane-open");
+  for (const node of workspace.parentElement.children) {
+    if (node !== workspace) node.inert = false;
+  }
+  if (TWO_PANE) {
+    for (const pane of TWO_PANE.panes) pane.request += 1;
+  }
+  if (restoreFocus) {
+    renderSidebar();
+    document.querySelector('[data-nav="two-pane"]').focus();
+  }
+}
+
+async function refreshTwoPaneExplorer() {
+  const workspace = TWO_PANE;
+  if (!workspace || workspace.busy || $("twoPaneExplorer").hidden) return;
+  $("twoPaneRefresh").disabled = true;
+  try {
+    await loadNav();
+    if (workspace === TWO_PANE && !$("twoPaneExplorer").hidden) {
+      await Promise.all(workspace.panes.map(pane => loadExplorerPane(workspace, pane)));
+    }
+  } finally {
+    $("twoPaneRefresh").disabled = false;
+  }
+}
+
+function createExplorerPane(workspace, side, folder) {
+  const left = side === "left";
+  const label = left ? "Left" : "Right";
+  const destination = left ? "right" : "left";
+  const pane = { side, label, folder, items: [], selected: new Set(), request: 0, busy: false,
+    query: "", count: 0, next: "", picker: h("select", { class: "select", "aria-label": `${label} folder` }),
+    search: inputEl({ type: "search", "aria-label": `Search ${side} folder`, placeholder: "Search this folder", maxlength: "200" }),
+    list: h("div", { class: "explorer-pane-rows" }), status: h("span", { class: "explorer-pane-count" }) };
+  pane.up = btn("↑", "icon-btn", () => {
+    const parent = (S.nav.folders || []).find(entry => entry.folder === pane.folder)?.parent || "";
+    changeExplorerFolder(workspace, pane, parent);
+  });
+  pane.up.setAttribute("aria-label", `${label} parent folder`);
+  pane.up.title = `${label} parent folder`;
+  pane.copy = btn(`Copy to ${destination}`, "btn", () => transferExplorerSelection(workspace, pane, "copy"));
+  pane.move = btn(`Move to ${destination}`, "btn", () => transferExplorerSelection(workspace, pane, "move"));
+  pane.selectAll = btn("Select loaded", "link-btn", () => {
+    const items = pane.items.filter(item => !item.part_num).slice(0, 40);
+    pane.selected = new Set(items.map(item => item.id));
+    renderExplorerPane(workspace, pane);
+  });
+  pane.clear = btn("Clear", "link-btn", () => {
+    pane.selected.clear();
+    renderExplorerPane(workspace, pane);
+  });
+  pane.picker.onchange = () => changeExplorerFolder(workspace, pane, pane.picker.value);
+  pane.search.addEventListener("input", debounce(() => {
+    if (workspace !== TWO_PANE || $("twoPaneExplorer").hidden) return;
+    pane.query = pane.search.value.trim();
+    loadExplorerPane(workspace, pane);
+  }, 180));
+  pane.element = h("article", { class: "explorer-pane", "aria-label": `${label} pane` },
+    h("header", { class: "explorer-pane-header" },
+      h("div", { class: "explorer-pane-title" }, h("h3", { text: label }), pane.status),
+      h("div", { class: "explorer-pane-path" }, pane.up, pane.picker),
+      pane.search),
+    pane.list,
+    h("footer", { class: "explorer-pane-footer" },
+      h("div", { class: "explorer-pane-selection" }, pane.selectAll, pane.clear),
+      h("div", { class: "explorer-pane-actions" }, pane.copy, pane.move)));
+  return pane;
+}
+
+function refreshExplorerFolderPicker(pane) {
+  const entries = S.nav.folders || [];
+  const canonical = entries.find(entry => entry.folder.toLowerCase() === pane.folder.toLowerCase());
+  pane.folder = canonical?.folder || "";
+  pane.picker.replaceChildren(h("option", { value: "", text: "All folders" }),
+    ...entries.map(entry => h("option", { value: entry.folder, text: entry.folder })));
+  pane.picker.value = pane.folder;
+}
+
+function changeExplorerFolder(workspace, pane, folder) {
+  if (workspace.busy) return;
+  pane.folder = folder;
+  pane.query = "";
+  pane.search.value = "";
+  loadExplorerPane(workspace, pane);
+}
+
+function updateExplorerPaneActions(workspace) {
+  for (const pane of workspace.panes) {
+    const other = workspace.panes.find(entry => entry !== pane);
+    const distinct = other && pane.folder && other.folder && pane.folder.toLowerCase() !== other.folder.toLowerCase();
+    const locked = workspace.busy || pane.busy || other?.busy || !distinct || !pane.selected.size;
+    pane.copy.disabled = Boolean(locked);
+    pane.move.disabled = Boolean(locked);
+    pane.picker.disabled = workspace.busy;
+    pane.up.disabled = workspace.busy || !pane.folder;
+    pane.search.disabled = workspace.busy || !pane.folder;
+    pane.selectAll.disabled = workspace.busy || pane.busy || !pane.items.some(item => !item.part_num);
+    pane.clear.disabled = workspace.busy || !pane.selected.size;
+    pane.status.textContent = pane.selected.size ? `${pane.selected.size} selected` :
+      pane.folder ? plural(pane.count, "file") : "";
+  }
+}
+
+async function loadExplorerPane(workspace, pane, append = false) {
+  const request = ++pane.request;
+  if (!append) {
+    refreshExplorerFolderPicker(pane);
+    pane.items = [];
+    pane.selected.clear();
+    pane.next = "";
+    pane.count = 0;
+  }
+  pane.busy = Boolean(pane.folder);
+  pane.error = "";
+  renderExplorerPane(workspace, pane);
+  if (!pane.folder) return;
+  try {
+    const params = new URLSearchParams({ folder: pane.folder, q: pane.query, sort: "name", direction: "asc", limit: 100 });
+    if (append && pane.next) params.set("cursor", pane.next);
+    const response = await api(`/api/items?${params}`);
+    if (workspace !== TWO_PANE || pane.request !== request || $("twoPaneExplorer").hidden) return;
+    const seen = new Set(pane.items.map(item => item.id));
+    pane.items.push(...response.items.filter(item => !seen.has(item.id)));
+    pane.next = response.next_cursor || "";
+    pane.count = response.total;
+  } catch (error) {
+    if (workspace === TWO_PANE && pane.request === request) pane.error = error.message;
+  } finally {
+    if (workspace === TWO_PANE && pane.request === request && !$("twoPaneExplorer").hidden) {
+      pane.busy = false;
+      renderExplorerPane(workspace, pane);
+    }
+  }
+}
+
+function renderExplorerPane(workspace, pane) {
+  if (!pane.list) return;
+  pane.list.replaceChildren();
+  const folders = (S.nav.folders || []).filter(entry =>
+    (entry.parent || "").toLowerCase() === pane.folder.toLowerCase() &&
+    (!pane.query || entry.name.toLowerCase().includes(pane.query.toLowerCase())));
+  for (const entry of folders) {
+    const button = btn(entry.name, "explorer-pane-folder-name", () => changeExplorerFolder(workspace, pane, entry.folder));
+    button.disabled = workspace.busy;
+    pane.list.append(h("div", { class: "explorer-pane-row explorer-pane-folder" }, folderIconNode(entry), button,
+      h("span", { class: "explorer-pane-size", text: plural(entry.n || 0, "file") })));
+  }
+  for (const item of pane.items) {
+    const check = h("input", { type: "checkbox", "aria-label": `Select ${item.name} in ${pane.side} pane`,
+      disabled: workspace.busy || Boolean(item.part_num), checked: pane.selected.has(item.id) });
+    if (item.part_num) check.title = "Transfer split archives from the regular file explorer.";
+    check.onchange = () => {
+      if (check.checked && pane.selected.size === 40) {
+        check.checked = false;
+        $("twoPaneStatus").textContent = "Transfer up to 40 files at a time.";
+      } else if (check.checked) pane.selected.add(item.id);
+      else pane.selected.delete(item.id);
+      updateExplorerPaneActions(workspace);
+    };
+    const name = btn(item.name, "explorer-pane-file-name", () => openViewerFor(item));
+    name.title = item.name;
+    pane.list.append(h("div", { class: "explorer-pane-row", "data-item-id": item.id }, check, fileIcon(item.kind),
+      name, h("span", { class: "explorer-pane-size", text: fmtSize(item.size) })));
+  }
+  if (pane.error) pane.list.append(h("p", { class: "explorer-pane-empty", text: pane.error }),
+    btn("Retry", "btn", () => loadExplorerPane(workspace, pane)));
+  else if (pane.busy) pane.list.append(h("p", { class: "explorer-pane-empty", text: "Loading…" }));
+  else if (!folders.length && !pane.items.length) pane.list.append(h("p", { class: "explorer-pane-empty",
+    text: pane.query ? "No matching files." : pane.folder ? "This folder is empty." : "No folders in this vault." }));
+  if (pane.next && !pane.busy && !pane.error)
+    pane.list.append(btn("Load more files", "btn explorer-pane-more", () => loadExplorerPane(workspace, pane, true)));
+  updateExplorerPaneActions(workspace);
+}
+
+async function transferExplorerSelection(workspace, pane, operation) {
+  if (workspace.busy || workspace !== TWO_PANE) return;
+  const target = workspace.panes.find(entry => entry !== pane);
+  const destination = target.folder;
+  const ids = Array.from(pane.selected);
+  if (!pane.folder || !destination || !ids.length) return;
+  workspace.busy = true;
+  const status = $("twoPaneStatus");
+  status.textContent = operation === "copy" ? "Copying…" : "Moving…";
+  for (const entry of workspace.panes) renderExplorerPane(workspace, entry);
+  try {
+    const data = await api("/api/library/panes/transfer", { method: "POST", body: {
+      source: pane.folder, destination, operation, item_ids: ids, vault_id: workspace.vaultId,
+    } });
+    if (workspace !== TWO_PANE || $("twoPaneExplorer").hidden) return;
+    const total = operation === "copy" ? data.copied : data.moved;
+    status.textContent = `${operation === "copy" ? "Copied" : "Moved"} ${plural(total, "file")} to ${data.folder}.${data.warning ? " " + data.warning : ""}`;
+    await Promise.all([loadNav(), loadItems({ reset: true })]);
+    if (workspace === TWO_PANE && !$("twoPaneExplorer").hidden)
+      await Promise.all(workspace.panes.map(entry => loadExplorerPane(workspace, entry)));
+  } catch (error) {
+    if (workspace === TWO_PANE && !$("twoPaneExplorer").hidden) status.textContent = error.message;
+  } finally {
+    workspace.busy = false;
+    if (workspace === TWO_PANE && !$("twoPaneExplorer").hidden) {
+      for (const entry of workspace.panes) renderExplorerPane(workspace, entry);
+    }
+  }
+}
+
 function transferCenterBucket(state) {
   if (transferActive(state)) return "active";
   if (state === "paused") return "paused";
@@ -9107,6 +9351,7 @@ function transferCenterBucket(state) {
   return "completed";
 }
 function openTransferCenter() {
+  closeTwoPaneExplorer(false);
   const center = $("transferCenter");
   if (!center) return;
   center.hidden = false;
@@ -9391,6 +9636,7 @@ function bindEvents() {
   document.querySelectorAll("#nav .nav-item").forEach((node) => {
     node.addEventListener("click", () => {
       if (node.dataset.nav === "transfers") { openTransferCenter(); return; }
+      if (node.dataset.nav === "two-pane") { openTwoPaneExplorer(); return; }
       if (node.dataset.nav === "media") {
         S.mediaKind = S.mediaKind || "video";
         navigateScope({ navMode: "media", folder: "", tag: "", kind: S.mediaKind === "continue" ? "" : S.mediaKind,
@@ -9633,6 +9879,8 @@ function bindEvents() {
   $("transferClose").addEventListener("click", () => { $("transferBar").hidden = true; syncTransferHeight(); });
   $("transferToggle").addEventListener("click", toggleTransfers);
   $("transferCenterClose").addEventListener("click", closeTransferCenter);
+  $("twoPaneClose").addEventListener("click", () => closeTwoPaneExplorer());
+  $("twoPaneRefresh").addEventListener("click", refreshTwoPaneExplorer);
   $("transferCenterFilter").addEventListener("change", () => {
     S.transferCenterFilter = $("transferCenterFilter").value;
     renderTransferCenter();
@@ -9919,6 +10167,7 @@ function moveSelectionBy(delta) {
   return selectEntryAt(index + delta);
 }
 function handleKeydown(event) {
+  if (!$("twoPaneExplorer").hidden && event.key !== "Escape") return;
   if (event.key === "Escape") {
     if (document.fullscreenElement) return;
     if (window.TFEReader && window.TFEReader.isOpen() && window.TFEReader.escape()) {
@@ -9926,6 +10175,7 @@ function handleKeydown(event) {
       return;
     }
     if (!$("modalRoot").hidden) { closeModal(); event.preventDefault(); return; }
+    if (!$("twoPaneExplorer").hidden) { closeTwoPaneExplorer(); event.preventDefault(); return; }
     if (!$("transferCenter").hidden) { closeTransferCenter(); event.preventDefault(); return; }
     if (!$("viewerOverlay").hidden) {
       if (VIEWER.gallery && VIEWER.gallery.fulled) { VIEWER.gallery.exit(); event.preventDefault(); return; }

@@ -21,6 +21,7 @@ click the chip for the last heartbeat, bot version and the file count it indexes
 - [2.6.43 stable](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.43) includes the original installer, standalone executable, and Android APK.
 - [2.6.44 Windows preview](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.44) adds content search with OCR, duplicate reports, the transfer center, and the media library.
 - [2.6.45 Windows preview](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.45) adds the indexing queue and the new file management tools.
+- [2.6.46 Windows preview](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.46) adds the two-pane explorer for copying and moving files between folders.
 
 Use [all releases](https://github.com/14Som/telegram-file-bot-v2/releases) to pick an older build.
 

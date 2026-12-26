@@ -2281,6 +2281,57 @@ class Catalog:
             "),0)", (chat_id, chat_id),
         )
 
+    def transfer_folder_files(self, chat_id: int, source: str, destination: str,
+                              item_ids: List[int], *, move: bool) -> List[Dict[str, Any]]:
+        """Validate a two-pane operation and, for moves, journal it in one transaction."""
+        if not source or not destination or source.casefold() == destination.casefold():
+            raise ValueError("Choose two different folders.")
+        ids = list(dict.fromkeys(item_ids))
+        if not 1 <= len(ids) <= 40:
+            raise ValueError("Select between 1 and 40 files.")
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE" if move else "BEGIN")
+            target_exists = conn.execute(
+                "SELECT 1 FROM folders WHERE chat_id=? AND "
+                "(name=? COLLATE NOCASE OR substr(name,1,length(?)+1)=(? || '/') COLLATE NOCASE) "
+                "UNION ALL SELECT 1 FROM items WHERE chat_id=? AND "
+                "(folder=? COLLATE NOCASE OR substr(folder,1,length(?)+1)=(? || '/') COLLATE NOCASE) LIMIT 1",
+                (chat_id, destination, destination, destination, chat_id, destination, destination, destination),
+            ).fetchone()
+            if target_exists is None:
+                raise ValueError("The destination folder is no longer available.")
+            marks = ", ".join("?" for _ in ids)
+            rows = conn.execute(
+                f"SELECT * FROM items WHERE chat_id=? AND folder=? COLLATE NOCASE "
+                f"AND hidden=0 AND id IN ({marks}) ORDER BY id",
+                (chat_id, source, *ids),
+            ).fetchall()
+            if len(rows) != len(ids):
+                raise ValueError("The selection changed. Refresh both panes and select the files again.")
+            if any(row["part_num"] for row in rows):
+                raise ValueError("Use the regular file explorer to transfer split archives.")
+            names = {row["name"].casefold() for row in rows}
+            if len(names) != len(rows):
+                raise ValueError("Select only one file per name before transferring.")
+            conflicts = {
+                row["name"].casefold() for row in conn.execute(
+                    "SELECT name FROM items WHERE chat_id=? AND folder=? COLLATE NOCASE",
+                    (chat_id, destination),
+                )
+            }
+            if names & conflicts:
+                conflict = next(row["name"] for row in rows if row["name"].casefold() in conflicts)
+                raise ValueError(f"The destination already has a file named {conflict}.")
+            if move:
+                self._insert_ancestors(conn, destination, chat_id)
+                entries = [self._activity_entry(row, {"folder": destination, "folder_source": "user"}) for row in rows]
+                conn.executemany(
+                    "UPDATE items SET folder=?, folder_source='user' WHERE chat_id=? AND id=?",
+                    [(destination, chat_id, row["id"]) for row in rows],
+                )
+                self._add_activity(conn, chat_id, "Move between panes", [entry for entry in entries if entry])
+        return [row_to_dict(row) for row in rows]
+
     def file_activity(self, chat_id: int, limit: int, before: int) -> List[Dict[str, Any]]:
         with self.connect() as conn:
             where = "chat_id=? AND id<?" if before else "chat_id=?"
