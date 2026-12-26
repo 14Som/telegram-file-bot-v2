@@ -4430,3 +4430,7 @@ body {
 }
 
 .two-pane-header-actions { display: flex; align-items: center; gap: 8px; }
+
+.explorer-pane-vault { width: 100%; min-width: 0; }
+.two-pane-status { max-height: 95px; overflow: auto; }
+.two-pane-status ul { margin: 4px 0; padding-inline-start: 20px; }

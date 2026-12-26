@@ -145,6 +145,12 @@ CREATE TABLE IF NOT EXISTS filing_rules (
     revision INTEGER NOT NULL,
     rules TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pane_transfer_receipts (
+    token TEXT PRIMARY KEY,
+    request TEXT NOT NULL,
+    result TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 CREATE TABLE IF NOT EXISTS file_activity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id INTEGER NOT NULL,
@@ -2282,9 +2288,13 @@ class Catalog:
         )
 
     def transfer_folder_files(self, chat_id: int, source: str, destination: str,
-                              item_ids: List[int], *, move: bool) -> List[Dict[str, Any]]:
-        """Validate a two-pane operation and, for moves, journal it in one transaction."""
-        if not source or not destination or source.casefold() == destination.casefold():
+                              item_ids: List[int], *, move: bool,
+                              destination_chat: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Validate a two-pane operation and journal same-vault moves atomically."""
+        target_chat = chat_id if destination_chat is None else destination_chat
+        if move and target_chat != chat_id:
+            raise ValueError("Cross-vault moves require a verified destination copy.")
+        if not source or not destination or (target_chat == chat_id and source.casefold() == destination.casefold()):
             raise ValueError("Choose two different folders.")
         ids = list(dict.fromkeys(item_ids))
         if not 1 <= len(ids) <= 40:
@@ -2296,7 +2306,7 @@ class Catalog:
                 "(name=? COLLATE NOCASE OR substr(name,1,length(?)+1)=(? || '/') COLLATE NOCASE) "
                 "UNION ALL SELECT 1 FROM items WHERE chat_id=? AND "
                 "(folder=? COLLATE NOCASE OR substr(folder,1,length(?)+1)=(? || '/') COLLATE NOCASE) LIMIT 1",
-                (chat_id, destination, destination, destination, chat_id, destination, destination, destination),
+                (target_chat, destination, destination, destination, target_chat, destination, destination, destination),
             ).fetchone()
             if target_exists is None:
                 raise ValueError("The destination folder is no longer available.")
@@ -2316,7 +2326,7 @@ class Catalog:
             conflicts = {
                 row["name"].casefold() for row in conn.execute(
                     "SELECT name FROM items WHERE chat_id=? AND folder=? COLLATE NOCASE",
-                    (chat_id, destination),
+                    (target_chat, destination),
                 )
             }
             if names & conflicts:
@@ -2331,6 +2341,45 @@ class Catalog:
                 )
                 self._add_activity(conn, chat_id, "Move between panes", [entry for entry in entries if entry])
         return [row_to_dict(row) for row in rows]
+
+    def begin_pane_receipt(self, token: str, request: Dict[str, Any]) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        signature = json.dumps(request, sort_keys=True)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT request,result FROM pane_transfer_receipts WHERE token=?", (token,)).fetchone()
+            if row:
+                if row["request"] != signature:
+                    raise ValueError("This transfer ID is already in use.")
+                return False, json.loads(row["result"]) if row["result"] is not None else None
+            conn.execute("INSERT INTO pane_transfer_receipts(token,request) VALUES(?,?)", (token, signature))
+        return True, None
+
+    def complete_pane_receipt(self, token: str, result: Dict[str, Any]) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE pane_transfer_receipts SET result=? WHERE token=?", (json.dumps(result), token))
+
+    def register_pane_copy(self, info: Dict[str, Any], source: Dict[str, Any], folder: str) -> int:
+        """Record a newly forwarded message under the intended name and folder."""
+        chat_id, message_id = info["chat_id"], info["message_id"]
+        fields = {**info, "name": source["name"], "folder": folder}
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            colliding = conn.execute(
+                "SELECT name FROM items WHERE chat_id=? AND folder=? COLLATE NOCASE AND message_id<>?",
+                (chat_id, folder, message_id),
+            ).fetchall()
+            if any(row["name"].casefold() == source["name"].casefold() for row in colliding):
+                raise ValueError("The destination acquired a file with that name during transfer.")
+            self._insert_ancestors(conn, folder, chat_id)
+            conn.execute(UPSERT_SQL, self._upsert_values(fields))
+            conn.execute(
+                "UPDATE items SET name=?, name_source='user', folder=?, folder_source='user', "
+                "tags=?, tags_source='user', note=?, favorite=?, fav_source='user', hidden=0 "
+                "WHERE chat_id=? AND message_id=?",
+                (source["name"], folder, source["tags"], source["note"], int(source["favorite"]), chat_id, message_id),
+            )
+            row = conn.execute("SELECT id FROM items WHERE chat_id=? AND message_id=?", (chat_id, message_id)).fetchone()
+        return int(row["id"])
 
     def file_activity(self, chat_id: int, limit: int, before: int) -> List[Dict[str, Any]]:
         with self.connect() as conn:

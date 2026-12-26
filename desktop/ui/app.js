@@ -1357,6 +1357,7 @@ function restoreLockView() {
 
 function showLock() {
   closeTwoPaneExplorer(false);
+  TWO_PANE = null;
   restoreLockView();
   $("lockOverlay").hidden = false;
   hideLogin();
@@ -1830,6 +1831,7 @@ function maybePromptPinSetup() {
 /* ---------------------------------------------------------------- login */
 function showLogin() {
   closeTwoPaneExplorer(false);
+  TWO_PANE = null;
   $("loginOverlay").hidden = false;
   renderLogin();
 }
@@ -9108,6 +9110,60 @@ function renderTransfers() {
 }
 let TWO_PANE = null;
 
+function explorerVaultOptions() {
+  const active = S.status?.vault;
+  return Array.from(new Map([...(S.status?.vaults || []), active].filter(Boolean)
+    .map(vault => [String(vault.id), vault])).values());
+}
+
+function setupPaneVaultPicker(pane) {
+  pane.vaultPicker.replaceChildren(...explorerVaultOptions().map(vault =>
+    h("option", { value: String(vault.id), text: vault.title || String(vault.id) })));
+  pane.vaultPicker.value = pane.vaultId;
+}
+
+async function selectExplorerVault(workspace, pane, vaultId) {
+  if (workspace.busy || pane.busy || vaultId === pane.vaultId) return;
+  pane.vaultPicker.value = pane.vaultId;
+  pane.busy = true;
+  updateExplorerPaneActions(workspace);
+  try {
+    const response = await api(`/api/library/panes/folders?${new URLSearchParams({ vault_id: vaultId })}`);
+    if (workspace !== TWO_PANE || $("twoPaneExplorer").hidden) return;
+    pane.vaultId = vaultId;
+    pane.folders = response.folders;
+    setupPaneVaultPicker(pane);
+    changeExplorerFolder(workspace, pane, "");
+  } catch (error) {
+    if (workspace !== TWO_PANE || $("twoPaneExplorer").hidden) return;
+    if (error.status === 403) {
+      const pin = inputEl({ type: "password", inputmode: "numeric", autocomplete: "off", maxlength: "16" });
+      const status = h("p", { class: "modal-note", role: "status" });
+      const title = explorerVaultOptions().find(vault => String(vault.id) === vaultId)?.title || "Storage vault";
+      openModal({ title: `Open ${title}`, subtitle: "Enter your app PIN to browse this vault in the pane",
+        content: h("div", {}, field("PIN", pin), status), actions: [
+          { label: "Cancel", onClick: closeModal },
+          { label: "Open vault", class: "primary", onClick: async setBusy => {
+            setBusy(true);
+            try {
+              await api("/api/library/panes/authorize", { method: "POST", body: { vault_id: vaultId, pin: pin.value } });
+              closeModal();
+              await selectExplorerVault(workspace, pane, vaultId);
+            } catch (err) { status.textContent = err.message; }
+            finally { setBusy(false); }
+          } }
+        ] });
+    } else {
+      $("twoPaneStatus").textContent = error.message;
+    }
+  } finally {
+    if (workspace === TWO_PANE) {
+      pane.busy = false;
+      updateExplorerPaneActions(workspace);
+    }
+  }
+}
+
 function openTwoPaneExplorer() {
   if (!ready()) return;
   const vaultId = String(S.status?.vault?.id || "");
@@ -9129,7 +9185,10 @@ function openTwoPaneExplorer() {
   $("twoPaneGrid").replaceChildren(...TWO_PANE.panes.map(pane => pane.element));
   $("twoPaneStatus").textContent = "";
   renderSidebar();
-  for (const pane of TWO_PANE.panes) loadExplorerPane(TWO_PANE, pane);
+  for (const pane of TWO_PANE.panes) {
+    setupPaneVaultPicker(pane);
+    loadExplorerPane(TWO_PANE, pane);
+  }
   TWO_PANE.panes[0].picker.focus();
 }
 
@@ -9169,12 +9228,14 @@ function createExplorerPane(workspace, side, folder) {
   const left = side === "left";
   const label = left ? "Left" : "Right";
   const destination = left ? "right" : "left";
-  const pane = { side, label, folder, items: [], selected: new Set(), request: 0, busy: false,
-    query: "", count: 0, next: "", picker: h("select", { class: "select", "aria-label": `${label} folder` }),
+  const pane = { side, label, folder, vaultId: workspace.vaultId, folders: S.nav.folders || [],
+    items: [], selected: new Set(), request: 0, busy: false,
+    query: "", count: 0, next: "", vaultPicker: h("select", { class: "select explorer-pane-vault", "aria-label": `${label} vault` }),
+    picker: h("select", { class: "select", "aria-label": `${label} folder` }),
     search: inputEl({ type: "search", "aria-label": `Search ${side} folder`, placeholder: "Search this folder", maxlength: "200" }),
     list: h("div", { class: "explorer-pane-rows" }), status: h("span", { class: "explorer-pane-count" }) };
   pane.up = btn("↑", "icon-btn", () => {
-    const parent = (S.nav.folders || []).find(entry => entry.folder === pane.folder)?.parent || "";
+    const parent = pane.folders.find(entry => entry.folder === pane.folder)?.parent || "";
     changeExplorerFolder(workspace, pane, parent);
   });
   pane.up.setAttribute("aria-label", `${label} parent folder`);
@@ -9191,6 +9252,7 @@ function createExplorerPane(workspace, side, folder) {
     renderExplorerPane(workspace, pane);
   });
   pane.picker.onchange = () => changeExplorerFolder(workspace, pane, pane.picker.value);
+  pane.vaultPicker.onchange = () => selectExplorerVault(workspace, pane, pane.vaultPicker.value);
   pane.search.addEventListener("input", debounce(() => {
     if (workspace !== TWO_PANE || $("twoPaneExplorer").hidden) return;
     pane.query = pane.search.value.trim();
@@ -9199,6 +9261,7 @@ function createExplorerPane(workspace, side, folder) {
   pane.element = h("article", { class: "explorer-pane", "aria-label": `${label} pane` },
     h("header", { class: "explorer-pane-header" },
       h("div", { class: "explorer-pane-title" }, h("h3", { text: label }), pane.status),
+      pane.vaultPicker,
       h("div", { class: "explorer-pane-path" }, pane.up, pane.picker),
       pane.search),
     pane.list,
@@ -9209,7 +9272,7 @@ function createExplorerPane(workspace, side, folder) {
 }
 
 function refreshExplorerFolderPicker(pane) {
-  const entries = S.nav.folders || [];
+  const entries = pane.folders;
   const canonical = entries.find(entry => entry.folder.toLowerCase() === pane.folder.toLowerCase());
   pane.folder = canonical?.folder || "";
   pane.picker.replaceChildren(h("option", { value: "", text: "All folders" }),
@@ -9228,11 +9291,13 @@ function changeExplorerFolder(workspace, pane, folder) {
 function updateExplorerPaneActions(workspace) {
   for (const pane of workspace.panes) {
     const other = workspace.panes.find(entry => entry !== pane);
-    const distinct = other && pane.folder && other.folder && pane.folder.toLowerCase() !== other.folder.toLowerCase();
+    const distinct = other && pane.folder && other.folder &&
+      (pane.vaultId !== other.vaultId || pane.folder.toLowerCase() !== other.folder.toLowerCase());
     const locked = workspace.busy || pane.busy || other?.busy || !distinct || !pane.selected.size;
     pane.copy.disabled = Boolean(locked);
     pane.move.disabled = Boolean(locked);
-    pane.picker.disabled = workspace.busy;
+    pane.picker.disabled = workspace.busy || pane.busy;
+    pane.vaultPicker.disabled = workspace.busy || pane.busy;
     pane.up.disabled = workspace.busy || !pane.folder;
     pane.search.disabled = workspace.busy || !pane.folder;
     pane.selectAll.disabled = workspace.busy || pane.busy || !pane.items.some(item => !item.part_num);
@@ -9244,30 +9309,46 @@ function updateExplorerPaneActions(workspace) {
 
 async function loadExplorerPane(workspace, pane, append = false) {
   const request = ++pane.request;
+  const current = () => workspace === TWO_PANE && pane.request === request && !$("twoPaneExplorer").hidden;
+  const active = pane.vaultId === workspace.vaultId;
   if (!append) {
-    refreshExplorerFolderPicker(pane);
     pane.items = [];
     pane.selected.clear();
     pane.next = "";
     pane.count = 0;
+    if (active) pane.folders = S.nav.folders || [];
   }
-  pane.busy = Boolean(pane.folder);
+  pane.busy = Boolean(pane.folder || !active);
   pane.error = "";
   renderExplorerPane(workspace, pane);
-  if (!pane.folder) return;
   try {
+    if (!append && !active) {
+      const response = await api(`/api/library/panes/folders?${new URLSearchParams({ vault_id: pane.vaultId })}`);
+      if (!current()) return;
+      pane.folders = response.folders;
+    }
+    if (!append) refreshExplorerFolderPicker(pane);
+    if (!pane.folder) return;
     const params = new URLSearchParams({ folder: pane.folder, q: pane.query, sort: "name", direction: "asc", limit: 100 });
     if (append && pane.next) params.set("cursor", pane.next);
-    const response = await api(`/api/items?${params}`);
-    if (workspace !== TWO_PANE || pane.request !== request || $("twoPaneExplorer").hidden) return;
+    if (!active) params.set("vault_id", pane.vaultId);
+    const response = await api(`${active ? "/api/items" : "/api/library/panes/items"}?${params}`);
+    if (!current()) return;
     const seen = new Set(pane.items.map(item => item.id));
     pane.items.push(...response.items.filter(item => !seen.has(item.id)));
     pane.next = response.next_cursor || "";
     pane.count = response.total;
   } catch (error) {
-    if (workspace === TWO_PANE && pane.request === request) pane.error = error.message;
+    if (current()) {
+      pane.error = error.message;
+      if (!active && error.status === 403) {
+        pane.folders = [];
+        pane.folder = "";
+        refreshExplorerFolderPicker(pane);
+      }
+    }
   } finally {
-    if (workspace === TWO_PANE && pane.request === request && !$("twoPaneExplorer").hidden) {
+    if (current()) {
       pane.busy = false;
       renderExplorerPane(workspace, pane);
     }
@@ -9277,7 +9358,7 @@ async function loadExplorerPane(workspace, pane, append = false) {
 function renderExplorerPane(workspace, pane) {
   if (!pane.list) return;
   pane.list.replaceChildren();
-  const folders = (S.nav.folders || []).filter(entry =>
+  const folders = pane.folders.filter(entry =>
     (entry.parent || "").toLowerCase() === pane.folder.toLowerCase() &&
     (!pane.query || entry.name.toLowerCase().includes(pane.query.toLowerCase())));
   for (const entry of folders) {
@@ -9298,7 +9379,9 @@ function renderExplorerPane(workspace, pane) {
       else pane.selected.delete(item.id);
       updateExplorerPaneActions(workspace);
     };
-    const name = btn(item.name, "explorer-pane-file-name", () => openViewerFor(item));
+    const name = pane.vaultId === workspace.vaultId
+      ? btn(item.name, "explorer-pane-file-name", () => openViewerFor(item))
+      : h("span", { class: "explorer-pane-file-name", text: item.name });
     name.title = item.name;
     pane.list.append(h("div", { class: "explorer-pane-row", "data-item-id": item.id }, check, fileIcon(item.kind),
       name, h("span", { class: "explorer-pane-size", text: fmtSize(item.size) })));
@@ -9313,23 +9396,39 @@ function renderExplorerPane(workspace, pane) {
   updateExplorerPaneActions(workspace);
 }
 
-async function transferExplorerSelection(workspace, pane, operation) {
+async function transferExplorerSelection(workspace, pane, operation, confirmed = false) {
   if (workspace.busy || workspace !== TWO_PANE) return;
   const target = workspace.panes.find(entry => entry !== pane);
   const destination = target.folder;
   const ids = Array.from(pane.selected);
   if (!pane.folder || !destination || !ids.length) return;
+  const crossVault = pane.vaultId !== target.vaultId;
+  if (operation === "move" && crossVault && !confirmed) {
+    const title = explorerVaultOptions().find(vault => String(vault.id) === target.vaultId)?.title || "the destination vault";
+    openModal({ title: "Move files across vaults",
+      subtitle: `Move ${plural(ids.length, "file")} to ${title}`,
+      content: h("p", { text: "Each file is copied and its bytes verified before its original Telegram message is deleted. A completed cross-vault move cannot be undone from Activity." }),
+      actions: [{ label: "Cancel", onClick: closeModal }, { label: "Verify and move", class: "primary", onClick: () => {
+        closeModal();
+        return transferExplorerSelection(workspace, pane, operation, true);
+      } }] });
+    return;
+  }
   workspace.busy = true;
   const status = $("twoPaneStatus");
-  status.textContent = operation === "copy" ? "Copying…" : "Moving…";
+  status.textContent = crossVault ? "Transferring and verifying file bytes…" : operation === "copy" ? "Copying…" : "Moving…";
   for (const entry of workspace.panes) renderExplorerPane(workspace, entry);
   try {
     const data = await api("/api/library/panes/transfer", { method: "POST", body: {
       source: pane.folder, destination, operation, item_ids: ids, vault_id: workspace.vaultId,
+      source_vault_id: pane.vaultId, destination_vault_id: target.vaultId,
+      request_id: crypto.randomUUID(), confirm_move: confirmed,
     } });
     if (workspace !== TWO_PANE || $("twoPaneExplorer").hidden) return;
     const total = operation === "copy" ? data.copied : data.moved;
+    const trouble = (data.outcomes || []).filter(row => row.error);
     status.textContent = `${operation === "copy" ? "Copied" : "Moved"} ${plural(total, "file")} to ${data.folder}.${data.warning ? " " + data.warning : ""}`;
+    if (trouble.length) status.append(h("ul", {}, ...trouble.map(row => h("li", { text: `${row.name}: ${row.error}` }))));
     await Promise.all([loadNav(), loadItems({ reset: true })]);
     if (workspace === TWO_PANE && !$("twoPaneExplorer").hidden)
       await Promise.all(workspace.panes.map(entry => loadExplorerPane(workspace, entry)));

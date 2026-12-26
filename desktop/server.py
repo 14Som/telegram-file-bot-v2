@@ -90,7 +90,7 @@ log = logging.getLogger("tfe.server")
 
 QUIT = threading.Event()
 COOKIE = "tfe_session"
-APP_VERSION = "2.6.46"
+APP_VERSION = "2.6.47"
 # The Android build extracts the interface next to its writable data and runs
 # the same server there; the desktop EXE keeps using the bundled copy.
 UI_DIR = Path(
@@ -1222,6 +1222,7 @@ async def lock_now(request: Request):
     if not applock.has_pin():
         raise TGError("Set a PIN first (Settings → Security).")
     state.locked = True
+    state.pane_authorized = set()
     state.session_pin = ""
     thumbcrypt.lock()
     _stop_thumb_warm(state)
@@ -2227,6 +2228,7 @@ async def logout(request: Request):
                 ),
             ) from exc
     await _hold_content_index(state, "signed_out")
+    state.pane_authorized = set()
     payload = await service.logout()
     # The sign-in screen must be reachable without the PIN; the PIN itself
     # stays set and locks the app again on the next launch.
@@ -4153,6 +4155,15 @@ class PaneTransferBody(BatchIdsBody):
     destination: str
     operation: Literal["copy", "move"]
     vault_id: str
+    source_vault_id: str = ""
+    destination_vault_id: str = ""
+    request_id: str = ""
+    confirm_move: bool = False
+
+
+class PaneAuthorizeBody(BaseModel):
+    vault_id: str
+    pin: str = ""
 
 
 class FilingRuleBody(BaseModel):
@@ -4234,24 +4245,223 @@ async def library_compare_copy(body: CompareCopyBody, request: Request):
         return await _copy_library_items(state, chat_id, [allowed[item_id] for item_id in ids], target)
 
 
+def _pane_saved_vault(state: Any, vault_id: str) -> Dict[str, Any]:
+    status = state.service.status()
+    active = _vault(status) or {}
+    if state.locked or not status.get("authorized"):
+        raise HTTPException(423, "Unlock the app and connect to Telegram.")
+    if vault_id == str(active.get("id")) and active.get("channel_id") is not None:
+        return active
+    entry = next((vault for vault in status.get("vaults", []) if str(vault["id"]) == vault_id), None)
+    if entry is None:
+        raise HTTPException(404, "Choose a saved storage vault.")
+    if re.fullmatch(r"-100[0-9]+", vault_id) is None:
+        raise HTTPException(400, "Two-pane transfers require Telegram channel vaults.")
+    # Telegram marks channel peers by subtracting the channel ID from -10**12.
+    return {**entry, "channel_id": -int(vault_id) - 10**12}
+
+
+def _pane_scope(state: Any, vault_id: str) -> Dict[str, Any]:
+    vault = _pane_saved_vault(state, vault_id)
+    active_id = str((_vault(state.service.status()) or {}).get("id"))
+    if vault_id != active_id and applock.has_pin() and vault_id not in getattr(state, "pane_authorized", set()):
+        raise HTTPException(403, "Enter your PIN to open this vault in a pane.")
+    return vault
+
+
+@app.post("/api/library/panes/authorize")
+async def authorize_pane_vault(body: PaneAuthorizeBody, request: Request):
+    state = _state(request)
+    _pane_saved_vault(state, body.vault_id)
+    if applock.has_pin() and not applock.verify(body.pin):
+        await asyncio.sleep(0.8)
+        raise HTTPException(403, "Wrong PIN.")
+    if not hasattr(state, "pane_authorized"):
+        state.pane_authorized = set()
+    state.pane_authorized.add(body.vault_id)
+    return {"authorized": True}
+
+
+@app.get("/api/library/panes/folders")
+async def list_pane_folders(request: Request, vault_id: str = Query(..., max_length=32)):
+    state = _state(request)
+    vault = _pane_scope(state, vault_id)
+    entries = await run_in_threadpool(state.catalog.folders, vault["channel_id"])
+    _pane_scope(state, vault_id)
+    return {"folders": entries}
+
+
+@app.get("/api/library/panes/items")
+async def list_pane_items(request: Request, vault_id: str = Query(..., max_length=32),
+                          folder: str = Query(..., max_length=180),
+                          q: str = Query("", max_length=200), cursor: str = Query("", max_length=400)):
+    state = _state(request)
+    vault = _pane_scope(state, vault_id)
+    folder = clean_folder_path(folder, "")
+    if not folder:
+        raise HTTPException(400, "Choose a folder.")
+    result = await run_in_threadpool(state.catalog.list, chat_id=vault["channel_id"], folder=folder, q=q,
+                                     sort="name", direction="asc", limit=100, cursor=cursor)
+    _pane_scope(state, vault_id)
+    return {"items": [public_item(item, vault) for item in result["items"]],
+            "total": result["total"], "next_cursor": result["next_cursor"]}
+
+
+def _pane_media_identity(message: Any, info: Dict[str, Any]) -> Tuple[Any, int, Any]:
+    media = getattr(message, "document", None) or getattr(message, "photo", None)
+    return getattr(media, "id", None), int(info.get("size") or 0), getattr(message, "edit_date", None)
+
+
+async def _pane_fingerprint(state: Any, message: Any, size: int) -> str:
+    if size <= 0:
+        raise TGError("Telegram did not report the file size.")
+    digest = hashlib.sha256()
+    count = 0
+    async for chunk in state.service.stream_chunks(message, 0, size):
+        count += len(chunk)
+        if count > size:
+            raise TGError("Telegram returned more bytes than expected.")
+        digest.update(chunk)
+    if count != size:
+        raise TGError("Telegram returned an incomplete file.")
+    return digest.hexdigest()
+
+
+def _pane_transfer_authorized(state, owner_id, source_id, destination_id):
+    active = _vault(state.service.status()) or {}
+    if str(active.get("id")) != owner_id:
+        raise HTTPException(409, "The active vault changed. Refresh both panes.")
+    _pane_scope(state, source_id)
+    _pane_scope(state, destination_id)
+
+
+async def _transfer_pane_message(state, item, folder, source, destination, source_chat, destination_chat,
+                                 owner_id, source_id, destination_id, move):
+    outcome = {"source_id": item["id"], "name": item["name"], "verified": False, "state": "failed"}
+    attempted_delete = False
+    try:
+        _pane_transfer_authorized(state, owner_id, source_id, destination_id)
+        message = await state.service.pane_message(source, item["message_id"])
+        source_info = state.service.describe(message, source_chat)
+        if not source_info or source_info["size"] != item["size"] or source_info["doc_id"] != item["doc_id"]:
+            raise TGError("Source file changed. Refresh the pane and try again.")
+        identity = _pane_media_identity(message, source_info)
+        source_hash = await _pane_fingerprint(state, message, identity[1])
+        _pane_transfer_authorized(state, owner_id, source_id, destination_id)
+        forwarded = await state.service.pane_forward(source, destination, item["message_id"])
+        if forwarded is None:
+            raise TGError("Telegram did not confirm a destination message. The source was kept.")
+        outcome["destination_message_id"] = forwarded.id
+        outcome["state"] = "unverified"
+        copied = await state.service.pane_message(destination, forwarded.id)
+        info = state.service.describe(copied, destination_chat)
+        if not info or info["size"] != identity[1]:
+            raise TGError("The destination size did not match. The source was kept.")
+        destination_identity = _pane_media_identity(copied, info)
+        copied_id = await run_in_threadpool(state.catalog.register_pane_copy, info, item, folder)
+        outcome["destination_id"] = copied_id
+        if await _pane_fingerprint(state, copied, identity[1]) != source_hash:
+            raise TGError("The destination checksum did not match. The source was kept.")
+        current_destination = await state.service.pane_message(destination, copied.id)
+        current_info = state.service.describe(current_destination, destination_chat)
+        if not current_info or _pane_media_identity(current_destination, current_info) != destination_identity:
+            raise TGError("The destination copy changed during verification.")
+        outcome.update(verified=True, state="copied")
+        if not move:
+            return outcome
+        outcome["state"] = "source_kept"
+        latest_source = await state.service.pane_message(source, item["message_id"])
+        latest_info = state.service.describe(latest_source, source_chat)
+        if not latest_info or _pane_media_identity(latest_source, latest_info) != identity:
+            raise TGError("The original Telegram file changed. The source was kept.")
+        current_item = await run_in_threadpool(state.catalog.get, item["id"])
+        current_copy = await run_in_threadpool(state.catalog.get, copied_id)
+        metadata = ("chat_id", "message_id", "doc_id", "size", "name", "folder", "tags", "note", "favorite", "hidden")
+        if (not current_item or any(current_item[key] != item[key] for key in metadata)
+            or not current_copy or current_copy["chat_id"] != destination_chat
+            or current_copy["message_id"] != copied.id or current_copy["doc_id"] != info["doc_id"]
+            or current_copy["size"] != info["size"] or current_copy["hidden"]
+            or current_copy["folder"] != folder or current_copy["name"] != item["name"]):
+            raise TGError("The library changed during verification. The source was kept.")
+        _pane_transfer_authorized(state, owner_id, source_id, destination_id)
+        attempted_delete = True
+        await state.service.pane_remove(source, item["message_id"])
+        if await state.service.pane_message(source, item["message_id"]) is not None:
+            raise TGError("Telegram still shows the original message.")
+        await run_in_threadpool(state.catalog.delete, item["id"])
+        if str(appconfig.default_vault()) == source_id:
+            await run_in_threadpool(Catalog.clear_bot_vault, state.bot_db, item["message_id"])
+        outcome["state"] = "moved"
+    except (TGError, ValueError, HTTPException) as exc:
+        if attempted_delete:
+            outcome.update(state="delete_uncertain", error="Destination verified. Source removal could not be confirmed.")
+        else:
+            outcome["error"] = str(exc.detail if isinstance(exc, HTTPException) else exc)[:240]
+    except Exception:
+        log.exception("Two-pane vault transfer failed")
+        if attempted_delete:
+            outcome.update(state="delete_uncertain", error="Destination verified. Source removal could not be confirmed.")
+        else:
+            outcome["error"] = "Transfer could not finish. Refresh the panes before trying again."
+    return outcome
+
+
 @app.post("/api/library/panes/transfer")
 async def library_pane_transfer(body: PaneTransferBody, request: Request):
     state = _state(request)
-    chat_id = _tools_scope(state)
-    source, destination = _comparison_paths(body.source, body.destination)
+    owner_chat = _tools_scope(state)
+    source_id = body.source_vault_id or body.vault_id
+    destination_id = body.destination_vault_id or body.vault_id
+    source, destination = clean_folder_path(body.source, ""), clean_folder_path(body.destination, "")
+    cross = source_id != destination_id
+    move = body.operation == "move"
+    if not source or not destination or (not cross and source.casefold() == destination.casefold()):
+        raise HTTPException(400, "Choose two different folders or vaults.")
+    if cross and move and not body.confirm_move:
+        raise HTTPException(400, "Confirm removal of the source after verification.")
     if not hasattr(state, "comparison_copy_lock"):
         state.comparison_copy_lock = asyncio.Lock()
     async with state.comparison_copy_lock:
-        vault = _tools_vault(state, chat_id)
-        if str(vault.get("id")) != body.vault_id:
+        owner = _tools_vault(state, owner_chat)
+        if str(owner.get("id")) != body.vault_id:
             raise HTTPException(409, "Vault changed. Open the two-pane explorer again.")
-        move = body.operation == "move"
+        source_vault, destination_vault = _pane_scope(state, source_id), _pane_scope(state, destination_id)
+        chat_id, target_chat = source_vault["channel_id"], destination_vault["channel_id"]
+        verified_transfer = cross or (not move and chat_id != owner_chat)
+        token = body.request_id
+        signature = body.model_dump()
+        if verified_transfer:
+            if re.fullmatch(r"[a-zA-Z0-9-]{16,64}", token) is None:
+                raise HTTPException(400, "A transfer ID is required.")
+            try:
+                created, previous = await run_in_threadpool(state.catalog.begin_pane_receipt, token, signature)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            if not created:
+                if previous is not None:
+                    return previous
+                raise HTTPException(409, "This transfer was already submitted. Refresh both panes before trying again.")
         try:
             items = await run_in_threadpool(
-                state.catalog.transfer_folder_files, chat_id, source, destination, body.item_ids, move=move
+                state.catalog.transfer_folder_files, chat_id, source, destination, body.item_ids,
+                move=move and not cross, destination_chat=target_chat,
             )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+        if verified_transfer:
+            source_entity = await state.service.pane_entity(source_id)
+            destination_entity = await state.service.pane_entity(destination_id)
+            results = []
+            for item in items:
+                results.append(await _transfer_pane_message(
+                    state, item, destination, source_entity, destination_entity, chat_id, target_chat,
+                    body.vault_id, source_id, destination_id, move,
+                ))
+            result = {"folder": destination, "copied": sum(row["state"] == "copied" for row in results),
+                      "moved": sum(row["state"] == "moved" for row in results), "outcomes": results,
+                      "item_ids": [row["destination_id"] for row in results if row.get("destination_id")]}
+            await run_in_threadpool(state.catalog.complete_pane_receipt, token, result)
+            return result
         if not move:
             return await _copy_library_items(state, chat_id, items, destination)
         warning = ""

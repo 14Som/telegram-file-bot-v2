@@ -1890,6 +1890,38 @@ class TelegramService:
                 copied.append(info)
         return copied
 
+    async def pane_entity(self, vault_id: str) -> Any:
+        if not self._authorized:
+            raise TGError("Log in first.")
+        entity, resolved = await self._resolve_target(vault_id)
+        if str(resolved["id"]) != vault_id or not isinstance(entity, types.Channel):
+            raise TGError("The saved vault no longer points to that channel.")
+        return entity
+
+    async def pane_message(self, entity: Any, message_id: int) -> Any:
+        client = self._require_ready()
+        try:
+            message = await client.get_messages(entity, ids=message_id)
+        except Exception as exc:
+            raise TGError(friendly_error(exc)) from exc
+        return message if message is not None and not isinstance(message, types.MessageEmpty) else None
+
+    async def pane_forward(self, source: Any, destination: Any, message_id: int) -> Any:
+        client = self._require_ready()
+        try:
+            return await client.forward_messages(destination, message_id, from_peer=source)
+        except Exception as exc:
+            raise TGError(friendly_error(exc)) from exc
+
+    async def pane_remove(self, source: Any, message_id: int) -> None:
+        client = self._require_ready()
+        try:
+            await client.delete_messages(source, [message_id])
+        except Exception as exc:
+            raise TGError(friendly_error(exc)) from exc
+        if int(source.id) == self._active_chat_id():
+            self._message_cache.pop(message_id, None)
+
     async def verify_messages(self, chat_id: int, message_ids: List[int]) -> Set[int]:
         client = self._require_ready()
         entity = self._entity
