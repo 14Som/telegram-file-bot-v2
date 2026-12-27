@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import html
 import zipfile
 import tempfile
 try:
@@ -51,6 +52,7 @@ from . import (
     mediatools,
     movielookup,
     playback,
+    tvshows,
     serverstatus,
     starlookup,
     storyboard,
@@ -90,7 +92,7 @@ log = logging.getLogger("tfe.server")
 
 QUIT = threading.Event()
 COOKIE = "tfe_session"
-APP_VERSION = "2.6.47"
+APP_VERSION = "2.6.48"
 # The Android build extracts the interface next to its writable data and runs
 # the same server there; the desktop EXE keeps using the bundled copy.
 UI_DIR = Path(
@@ -262,7 +264,7 @@ CSP = (
 PUBLIC_ITEM_KEYS = (
     "id", "message_id", "name", "kind", "kind_label", "mime", "size", "width",
     "height", "duration", "folder", "tags", "favorite", "caption", "note",
-    "tg_date", "added_at", "hidden", "has_thumb", "thumb_version", "play_pos", "part_num",
+    "tg_date", "added_at", "hidden", "has_thumb", "thumb_version", "play_pos", "played_at", "part_num",
 )
 
 
@@ -341,9 +343,19 @@ class MergeBody(BaseModel):
     item_id: int
 
 
+class TVShowCorrectionBody(BaseModel):
+    title: str = ""
+    season: int = 1
+    episode: int = 1
+
+
 class PlaybackBody(BaseModel):
     position: float = 0
     duration: float = 0
+
+
+class WatchedBody(BaseModel):
+    watched: bool = True
 
 
 class MpvBody(BaseModel):
@@ -2523,17 +2535,17 @@ async def save_position(item_id: int, body: PlaybackBody, request: Request):
     position = max(0.0, float(body.position or 0))
     duration = float(body.duration or item.get("duration") or 0)
     # Finished files start from the beginning next time.
-    if duration and position >= duration - 5:
-        position = 0.0
-    await run_in_threadpool(
-        state.catalog.update,
-        item_id,
-        play_pos=round(position, 2),
-        played_at=datetime.now().isoformat(timespec="seconds") if position else "",
-    )
+    completed = False
+    if completed: position = 0.0
+    await run_in_threadpool(state.catalog.update, item_id, play_pos=round(position, 2), played_at=datetime.now().isoformat(timespec="seconds") if (position or completed) else "")
     return {"saved": True, "play_pos": position}
 
 
+@app.post("/api/items/{item_id}/watched")
+async def mark_watched(item_id: int, body: WatchedBody, request: Request):
+    state = _state(request); item = await _scoped_item(state, item_id)
+    updated = await run_in_threadpool(state.catalog.update, item_id, play_pos=0, played_at=datetime.now().isoformat(timespec="seconds") if body.watched else "")
+    return {"item": public_item(updated, _vault(state.service.status())), "watched": bool(body.watched)}
 # --------------------------------------------------------------------- movies
 @app.post("/api/items/{item_id}/movie/search")
 async def movie_search(item_id: int, body: MovieSearchBody, request: Request):
@@ -5579,7 +5591,56 @@ async def _serve_media(
     )
 
 
-# ----------------------------------------------------------------- playback
+# --------------------------------------------------------------- TV shows
+@app.get("/api/tvshows")
+async def tv_shows(request: Request):
+    state = _state(request)
+    vault = _vault(state.service.status())
+    chat_id = _chat_id(state)
+    if not vault or chat_id is None:
+        return {"shows": []}
+    raw = []
+    offset = 0
+    while True:
+        page = await run_in_threadpool(state.catalog.list, kind="video", limit=500, offset=offset, chat_id=chat_id, sort="date", direction="desc")
+        raw.extend(page.get("items") or [])
+        if len(raw) >= int(page.get("total") or len(raw)) or not page.get("items"): break
+        offset += len(page["items"])
+    grouped = tvshows.group(raw)
+    def expose(item):
+        season, episode, watched = item.get("season"), item.get("episode"), item.get("watched")
+        value = public_item(item, vault)
+        value.update({"season": season, "episode": episode, "watched": watched})
+        return value
+    matched = {int(item["id"]) for show in grouped for season in show["seasons"] for item in season["episodes"]}
+    for show in grouped:
+        for season in show["seasons"]:
+            season["episodes"] = [expose(item) for item in season["episodes"]]
+        if show.get("next_up"):
+            show["next_up"] = expose(show["next_up"])
+    unmatched = [expose(item) for item in raw if int(item["id"]) not in matched]
+    return {"shows": grouped, "unmatched": unmatched}
+@app.patch("/api/items/{item_id}/tvshow")
+async def patch_tvshow(item_id: int, body: TVShowCorrectionBody, request: Request):
+    state = _state(request); item = await _scoped_item(state, item_id)
+    if item.get("kind") != "video": raise HTTPException(422, "TV show corrections apply to videos only.")
+    title = body.title.strip()
+    if not title: raise HTTPException(422, "A show title is required.")
+    if body.season < 0 or body.episode < 1: raise HTTPException(422, "Season must be 0 or greater and episode must be at least 1.")
+    try: data = json.loads(item.get("meta_json") or "{}")
+    except (TypeError, ValueError): data = {}
+    data["tvshow"] = {"title": title, "season": body.season, "episode": body.episode}
+    updated = await run_in_threadpool(state.catalog.update, item_id, meta_json=json.dumps(data, separators=(",", ":")))
+    return {"item": public_item(updated, _vault(state.service.status()))}
+
+@app.delete("/api/items/{item_id}/tvshow")
+async def reset_tvshow(item_id: int, request: Request):
+    state = _state(request); item = await _scoped_item(state, item_id)
+    try: data = json.loads(item.get("meta_json") or "{}")
+    except (TypeError, ValueError): data = {}
+    data.pop("tvshow", None)
+    updated = await run_in_threadpool(state.catalog.update, item_id, meta_json=json.dumps(data, separators=(",", ":")))
+    return {"item": public_item(updated, _vault(state.service.status()))}# ----------------------------------------------------------------- playback
 class PlayPrepareBody(BaseModel):
     video: str = "copy"
     audio: int = 0
@@ -5813,6 +5874,53 @@ async def play_embedded_subtitle(
     )
 
 
+@app.get("/api/play/{item_id}/subs/local-search")
+async def play_local_subtitle_search(item_id: int, request: Request, q: str = Query("", max_length=200), track: str = Query("", max_length=120), shift: float = Query(0, ge=-60, le=60)):
+    state = _state(request); item = await _scoped_item(state, item_id)
+    needle = q.strip().casefold()
+    if not needle: return {"results": []}
+    paths = []
+    if track.startswith("side:"):
+        try: sub_id = int(track.split(":", 1)[1])
+        except (TypeError, ValueError): raise HTTPException(404, "Subtitle track not found.")
+        allowed = await run_in_threadpool(playback.sidecar_subtitles, state.catalog, item)
+        sub = next((entry for entry in allowed if int(entry["id"]) == sub_id), None)
+        if sub is None: raise HTTPException(404, "Subtitle track not found.")
+        path = await playback.ensure_sidecar_vtt(state, item, await run_in_threadpool(state.catalog.get, sub_id))
+        paths.append((sub.get("label") or sub.get("name") or "Subtitle", path))
+    elif track.startswith("emb:"):
+        try: index = int(track.split(":", 1)[1])
+        except (TypeError, ValueError): raise HTTPException(404, "Subtitle track not found.")
+        tracks = playback.cached_probe(item) or {}; allowed = {int(entry.get("index")) for entry in tracks.get("subs", []) if entry.get("text")}
+        if index not in allowed: raise HTTPException(404, "Subtitle track not found.")
+        path = playback.embedded_path(item, index)
+        if path: paths.append((f"Track {index + 1}", path))
+    elif track.startswith("online:"):
+        digest = track.split(":", 1)[1]
+        if not re.fullmatch(r"[0-9a-f]{8,40}", digest, re.I): raise HTTPException(404, "Subtitle track not found.")
+        path = playback.ONLINE_DIR / f"{digest}.vtt"
+        if path.is_file(): paths.append(("Downloaded subtitle", path))
+        else: raise HTTPException(404, "Subtitle track not found.")
+    else:
+        # Default only to a sidecar whose basename belongs to this episode.
+        base = Path(str(item.get("name") or "")).stem.casefold()
+        for sub in await run_in_threadpool(playback.sidecar_subtitles, state.catalog, item):
+            if Path(str(sub.get("name") or "")).stem.casefold().startswith(base):
+                try: paths.append((sub.get("label") or sub.get("name"), await playback.ensure_sidecar_vtt(state, item, await run_in_threadpool(state.catalog.get, int(sub["id"])))) )
+                except Exception: pass
+                break
+    results=[]
+    cue_re = re.compile(r"(?m)^((?:\d{2}:)?\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}[.,]\d{3}) --> .*?\n([\s\S]*?)(?=\n\s*\n|\Z)")
+    for label, path in paths:
+        try: text = await run_in_threadpool(path.read_text, "utf-8")
+        except Exception: continue
+        for match in cue_re.finditer(text):
+            body = html.unescape(re.sub(r"<[^>]+>", "", match.group(2)).replace("\n", " ").strip())
+            if needle in body.casefold():
+                parts = match.group(1).replace(",", ".").split(":")
+                seconds = float(parts[-1]) + float(parts[-2]) * 60 + (float(parts[-3]) * 3600 if len(parts) == 3 else 0) + shift
+                results.append({"track": label, "time": seconds, "timestamp": match.group(1), "text": body})
+    return {"results": results[:100]}
 @app.get("/api/play/subs/search")
 async def play_search_subtitles(
     request: Request,
