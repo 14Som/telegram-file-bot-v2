@@ -8469,10 +8469,12 @@ function promptSettings() {
         } catch (error) { toast(error.message, "error"); }
       }),
       st.authorized ? btn("Log out…", "btn danger", () => promptLogout()) : null,
-      btn("Check for updates…", "btn", promptUpdate),
       btn("Server details…", "btn", () => { closeModal(); showServerDetails(); }),
       btn("Quit app", "btn", quitApp)
     )
+  );
+  const updateAction = h("div", { class: "settings-section" },
+    h("div", { class: "settings-actions" }, btn("Check for updates…", "btn", promptUpdate))
   );
   const sectionTools = h("div", { class: "settings-section" },
     h("h3", { text: "Library tools" }),
@@ -8495,7 +8497,7 @@ function promptSettings() {
     h("p", { class: "modal-note", text: "The Telegram session and library database are stored in your Windows profile (%APPDATA%\\TelegramFileExplorer). The bot runs on your always-on server, so this app never starts or stops it, and the bot token is never used here." }),
     h("p", { class: "modal-note", text: `Files above your Telegram account limit (${uploadLimitLabel()} per file) are split into archive parts automatically. The library shows the set as one file, and Download fetches every part and joins them back into the original file. Deleting from Telegram removes the message from the channel.` })
   );
-  const content = h("div", {}, account, sectionAppearance, sectionSecurity, sectionChannel, sectionLibrary, sectionTools, sectionConnection, shortcuts, notes);
+  const content = h("div", {}, updateAction, account, sectionAppearance, sectionSecurity, sectionChannel, sectionLibrary, sectionTools, sectionConnection, shortcuts, notes);
   openModal({
     title: "Settings and help",
     subtitle: "Account, appearance, channel, library and shortcuts",
@@ -8528,7 +8530,7 @@ async function promptUpdate() {
     title: `Update to version ${info.latest}?`,
     content: h("div", {},
       h("p", { text: `A newer version is available (${info.latest}). The download is ${fmtSize(info.size || 0)}.` }),
-      notes ? h("p", { class: "modal-note", text: notes }) : null,
+      notes ? h("div", {}, h("strong", { text: "What’s New" }), h("p", { class: "modal-note", text: notes })) : null,
       h("p", { class: "modal-note", text: "The app saves the library snapshot to your vault, closes, replaces itself and reopens on the new version." })
     ),
     actions: [
