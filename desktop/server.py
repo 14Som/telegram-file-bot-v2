@@ -6009,3 +6009,14 @@ async def doc_pdf(item_id: int, request: Request):
         media_type="application/pdf",
         headers={"Cache-Control": "private, max-age=86400"},
     )
+
+
+# Desktop-only local video import. Existing local request guards apply to every route.
+if not MOBILE and not NO_UPLOAD:
+    from . import autoimport_routes
+
+    autoimport_routes.install(
+        app, chat_id=_chat_id, spawn=_spawn, upload_runner=_run_upload_entry,
+        upload_gate=_upload_semaphore, free_name=_free_upload_name,
+        upload_limit=UPLOAD_LIMIT, part_size=PART_SIZE,
+    )

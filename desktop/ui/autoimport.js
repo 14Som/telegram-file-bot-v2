@@ -1,0 +1,256 @@
+/* Desktop local video importer. Uses the same authenticated API as Explorer. */
+(() => {
+  const launcher = document.getElementById("autoImportBtn");
+  if (!launcher) return;
+  let monitor = null;
+  let opening = false;
+
+  function stopMonitor() {
+    if (monitor !== null) clearInterval(monitor);
+    monitor = null;
+  }
+
+  launcher.addEventListener("click", async () => {
+    if (opening) return;
+    if (!ready() || !$('lockOverlay').hidden) {
+      toast("Unlock Explorer and choose a vault first.", "error");
+      return;
+    }
+    opening = true;
+    try {
+      const initial = await api("/api/auto-import/status");
+      if (!ready() || !$('lockOverlay').hidden) return;
+      stopMonitor();
+      showImporter(initial);
+    } catch (error) {
+      toast(error.message || "Auto Downloader is unavailable.", "error");
+    } finally {
+      opening = false;
+    }
+  });
+
+  function showImporter(initial) {
+    const intendedVault = String(initial.vault);
+    const intendedOwner = String(initial.owner);
+    const maxBatch = initial.max_batch || 50;
+    const local = inputEl({ type: "text", value: initial.default_folder, maxlength: 1024, spellcheck: "false" });
+    const hours = h("select", { class: "select", "aria-label": "Scan period" },
+      h("option", { value: "24", text: "Last 24 hours" }),
+      h("option", { value: "48", text: "Last 48 hours" }),
+      h("option", { value: "168", text: "Last 7 days" }));
+    const destination = libraryFolderInput("Destination folder", S.folder || "Videos/Imports", "auto-import-folders");
+    destination.input.maxLength = 180;
+    const notice = h("p", { class: "modal-note", text: "Scan completed-looking local video files by modification time. Website downloads must be initiated separately. Original files are kept." });
+    const results = h("div", { class: "auto-import-list", "aria-label": "Scan results" });
+    const queue = h("div", { class: "auto-import-list", "aria-label": "Import queue" });
+    const summary = h("span", { class: "auto-import-meta", role: "status", text: "Choose an inbox folder and scan." });
+    const message = h("div", { class: "auto-import-message", role: "status" });
+    const authorized = h("input", { type: "checkbox", "aria-label": "I have permission to store these files" });
+    const selected = new Set();
+    let candidates = [];
+    let scanId = "";
+    let busy = false;
+    let batchRunning = Boolean(initial.running);
+    let scopeChanged = false;
+    let requestInFlight = false;
+    const rowChecks = new Map();
+    const scanBtn = btn("Scan folder", "btn", scan);
+    const selectAll = btn("Select up to 50", "btn", () => {
+      selected.clear();
+      for (const item of candidates.slice(0, maxBatch)) selected.add(item.id);
+      for (const [id, control] of rowChecks) control.checked = selected.has(id);
+      updateControls();
+    });
+    const clear = btn("Clear selection", "btn", () => {
+      selected.clear();
+      for (const control of rowChecks.values()) control.checked = false;
+      updateControls();
+    });
+    const startBtn = btn("Upload selected", "btn primary", start);
+    const resumeBtn = btn("Resume paused", "btn", () => queueAction("resume"));
+    const cancelBtn = btn("Cancel remaining", "btn", () => queueAction("cancel-pending"));
+    const panel = h("div", { class: "auto-import-panel" },
+      notice,
+      h("div", { class: "auto-import-scope" }, h("strong", { text: initial.vault_title }), h("span", { class: "auto-import-meta", text: "Active destination vault" })),
+      field("Local inbox folder (paste the full path)", local),
+      h("div", { class: "auto-import-actions" }, hours, scanBtn),
+      h("div", { class: "auto-import-actions" }, selectAll, clear, summary),
+      results,
+      destination.node,
+      h("label", { class: "auto-import-confirm" }, authorized, " I have permission to store the selected files in this vault."),
+      h("div", { class: "auto-import-actions" }, startBtn, message),
+      h("div", { class: "auto-import-queue-head" }, h("strong", { text: "Import queue" }), resumeBtn, cancelBtn),
+      queue,
+      h("p", { class: "modal-note", text: "Uploads run in the background while Explorer stays open. Use Transfers to cancel an active upload. Jobs requiring review are not retried automatically." })
+    );
+
+    function setMessage(value, error = false) {
+      message.textContent = value || "";
+      message.classList.toggle("error", error);
+    }
+
+    function updateControls() {
+      const count = selected.size;
+      const bytes = candidates.filter(item => selected.has(item.id)).reduce((sum, item) => sum + item.size, 0);
+      if (scanId) summary.textContent = `${count} selected · ${fmtSize(bytes)}`;
+      scanBtn.disabled = busy || scopeChanged;
+      selectAll.disabled = busy || !candidates.length || scopeChanged;
+      clear.disabled = busy || !count;
+      startBtn.disabled = busy || batchRunning || scopeChanged || !scanId || !count || !authorized.checked || !destination.input.value.trim();
+      for (const control of rowChecks.values()) control.disabled = busy || scopeChanged;
+      authorized.disabled = busy || scopeChanged;
+      destination.input.disabled = busy || scopeChanged;
+    }
+
+    function renderResults(items, thumbnails) {
+      rowChecks.clear();
+      results.replaceChildren();
+      if (!items.length) {
+        results.append(h("p", { class: "auto-import-empty", text: "No recent supported videos found. Wait for downloads to finish or change the scan period." }));
+      }
+      for (const item of items) {
+        const checkbox = h("input", { type: "checkbox", "aria-label": `Select ${item.name}` });
+        rowChecks.set(item.id, checkbox);
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked && selected.size >= maxBatch) {
+            checkbox.checked = false;
+            setMessage(`Select at most ${maxBatch} files per batch.`, true);
+          } else if (checkbox.checked) selected.add(item.id);
+          else selected.delete(item.id);
+          updateControls();
+        });
+        const dot = item.name.lastIndexOf('.');
+        item.title = dot > 0 ? item.name.slice(0, dot) : item.name;
+        const filename = inputEl({ type: "text", value: item.title, maxlength: 140, "aria-label": `New name for ${item.name}` });
+        filename.addEventListener("input", () => { item.title = filename.value; });
+        const preview = h("div", { class: "auto-import-thumb", "aria-hidden": "true" }, iconNode("play"));
+        if (thumbnails) {
+          const photo = h("img", { alt: "", loading: "lazy", decoding: "async", src: `/api/auto-import/thumbnail?scan_id=${encodeURIComponent(scanId)}&item_id=${encodeURIComponent(item.id)}` });
+          photo.addEventListener("error", () => { photo.remove(); });
+          preview.append(photo);
+        }
+        results.append(h("div", { class: "auto-import-row" }, checkbox, preview,
+          h("div", { class: "auto-import-file" },
+            h("span", { class: "auto-import-name", title: item.name, text: item.name }),
+            h("span", { class: "auto-import-meta", text: `${fmtSize(item.size)} · modified ${new Date(item.modified_at * 1000).toLocaleString()}` }),
+            filename)));
+      }
+      updateControls();
+    }
+
+    async function scan() {
+      if (busy || scopeChanged) return;
+      busy = true;
+      scanId = "";
+      selected.clear();
+      candidates = [];
+      authorized.checked = false;
+      rowChecks.clear();
+      results.replaceChildren(h("p", { class: "auto-import-empty", text: "Scanning local folder…" }));
+      updateControls();
+      setMessage("");
+      summary.textContent = "Scanning…";
+      try {
+        const data = await api("/api/auto-import/scan", { method: "POST", body: { folder: local.value.trim(), hours: Number(hours.value) } });
+        scanId = data.scan_id;
+        candidates = data.items || [];
+        renderResults(candidates, Boolean(data.thumbnail_available));
+        setMessage((data.limited ? "Showing newest 500 matches. Narrow the scan if needed." : `${candidates.length} recent videos found.`) + (!data.thumbnail_available && candidates.length ? " Local previews require Explorer’s optional FFmpeg helper." : ""));
+      } catch (error) {
+        results.replaceChildren();
+        summary.textContent = "Scan failed";
+        setMessage(error.message, true);
+      } finally {
+        busy = false;
+        updateControls();
+      }
+    }
+
+    async function start() {
+      if (startBtn.disabled) return;
+      busy = true;
+      updateControls();
+      try {
+        const data = await api("/api/auto-import/start", { method: "POST", body: {
+          scan_id: scanId, vault: intendedVault, owner: intendedOwner, folder: destination.input.value.trim(),
+          authorized: authorized.checked,
+          items: candidates.filter(item => selected.has(item.id)).map(item => ({ id: item.id, title: item.title.trim() }))
+        }});
+        batchRunning = true;
+        scanId = "";
+        selected.clear();
+        authorized.checked = false;
+        candidates = [];
+        rowChecks.clear();
+        results.replaceChildren();
+        summary.textContent = `${data.queued} queued`;
+        setMessage("Queued. You can close this window while uploads run.");
+        startTransferPolling();
+        await refresh();
+      } catch (error) {
+        setMessage(error.message, true);
+      } finally {
+        busy = false;
+        updateControls();
+      }
+    }
+
+    async function queueAction(action) {
+      if (scopeChanged) return;
+      try {
+        await api(`/api/auto-import/${action}`, { method: "POST", body: { vault: intendedVault, owner: intendedOwner } });
+        if (action === "resume") startTransferPolling();
+        await refresh();
+      } catch (error) { setMessage(error.message, true); }
+    }
+
+    function renderQueue(data) {
+      batchRunning = Boolean(data.running);
+      const jobs = data.jobs || [];
+      queue.replaceChildren();
+      if (!jobs.length) queue.append(h("p", { class: "auto-import-empty", text: "No imports yet." }));
+      for (const job of jobs) {
+        const progress = job.state === "uploading" ? ` · ${Math.min(100, Math.round((job.sent || 0) * 100 / Math.max(1, job.size)))}%` : "";
+        queue.append(h("div", { class: "auto-import-row" },
+          h("div", { class: "auto-import-file" },
+            h("span", { class: "auto-import-name", text: job.name }),
+            h("span", { class: "auto-import-meta", text: `${job.folder} · ${fmtSize(job.size)}` }),
+            job.error ? h("span", { class: "auto-import-job-error", text: job.error }) : null),
+          h("span", { class: "auto-import-state", text: job.state.replaceAll('_', ' ') + progress })));
+      }
+      resumeBtn.disabled = scopeChanged || batchRunning || !jobs.some(job => job.state === "paused");
+      cancelBtn.disabled = scopeChanged || !jobs.some(job => ["queued", "paused"].includes(job.state));
+      updateControls();
+    }
+
+    async function refresh() {
+      if (requestInFlight) return;
+      if (!ready() || !$('lockOverlay').hidden) { stopMonitor(); return; }
+      requestInFlight = true;
+      try {
+        const data = await api("/api/auto-import/status");
+        if (String(data.vault) !== intendedVault || String(data.owner) !== intendedOwner) {
+          scopeChanged = true;
+          setMessage("Vault changed. Close and reopen Auto Downloader.", true);
+          updateControls();
+          resumeBtn.disabled = cancelBtn.disabled = true;
+          stopMonitor();
+          return;
+        }
+        renderQueue(data);
+        if (data.running) startTransferPolling();
+        else if (!panel.isConnected) { await pollTransfers(); stopMonitor(); }
+      } catch (error) {
+        if (error.status === 423 || error.status === 409) stopMonitor();
+        else if (panel.isConnected) setMessage(error.message, true);
+      } finally { requestInFlight = false; }
+    }
+
+    authorized.addEventListener("change", updateControls);
+    destination.input.addEventListener("input", updateControls);
+    openModal({ title: "Auto Downloader", subtitle: "Local video import", wide: true, content: panel,
+      actions: [{ label: "Close", onClick: closeModal }] });
+    renderQueue(initial);
+    monitor = setInterval(refresh, 1800);
+  }
+})();

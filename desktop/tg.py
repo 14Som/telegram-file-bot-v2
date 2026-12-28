@@ -2019,6 +2019,13 @@ class TelegramService:
         # never redirect a file (or its cleanup) into another channel.
         target = self._entity
         chat_id = int(target.id)
+        # Auto-import jobs capture the owner and target before any local staging.
+        # A concurrent vault or account switch must not redirect the upload.
+        if "expected_import_vault" in entry and (
+            chat_id != int(entry["expected_import_vault"])
+            or int((self._user or {}).get("id") or 0) != int(entry["expected_import_owner"])
+        ):
+            raise TGError("The destination account or vault changed before import.")
         transfer_id = entry["transfer_id"]
         name = clean_name(entry["name"])
         path = Path(entry["path"])
