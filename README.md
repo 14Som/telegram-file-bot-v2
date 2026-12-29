@@ -25,7 +25,8 @@ click the chip for the last heartbeat, bot version and the file count it indexes
 - [2.6.47 Windows preview](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.47) adds cross-vault copy and verified move to the two-pane explorer.
 - [2.6.48 Windows preview](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.48) adds TV Shows, Next Up and in-player subtitle search.
 - [2.6.49 for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.49) fixes a playback warning when pausing immediately after jumping to a subtitle.
-- [2.6.50 latest stable for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.50) puts Check for updates at the top of Settings and labels the release notes in the update prompt.
+- [2.6.50 for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.50) puts Check for updates at the top of Settings and labels the release notes in the update prompt.
+- [2.6.51 latest stable for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.51) adds Auto Downloader with a manual website browser, a managed video inbox, and verified uploads.
 
 Use [all releases](https://github.com/14Som/telegram-file-bot-v2/releases) to pick an older build.
 

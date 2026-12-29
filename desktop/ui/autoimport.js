@@ -40,15 +40,18 @@
       h("option", { value: "168", text: "Last 7 days" }));
     const destination = libraryFolderInput("Destination folder", S.folder || "Videos/Imports", "auto-import-folders");
     destination.input.maxLength = 180;
-    const notice = h("p", { class: "modal-note", text: "Open a website in Explorer’s separate browser window. You control navigation and any downloads. Return here to scan the finished local videos. Original files are kept." });
+    const notice = h("p", { class: "modal-note", text: "Open a website in Explorer’s separate browser window. You control navigation and any downloads. Completed approved downloads appear here automatically. Local folder scanning remains available; originals are kept." });
+    const downloadStatus = h("p", { class: "auto-import-meta", role: "status" });
     const results = h("div", { class: "auto-import-list", "aria-label": "Scan results" });
     const queue = h("div", { class: "auto-import-list", "aria-label": "Import queue" });
     const summary = h("span", { class: "auto-import-meta", role: "status", text: "Choose an inbox folder and scan." });
     const message = h("div", { class: "auto-import-message", role: "status" });
     const authorized = h("input", { type: "checkbox", "aria-label": "I have permission to store these files" });
     const selected = new Set();
-    let candidates = [];
-    let scanId = "";
+    let candidates = initial.inbox || [];
+    let scanId = initial.inbox_scan_id || "";
+    let browserInbox = { scanId, items: candidates, thumbnails: Boolean(initial.thumbnail_available) };
+    let renderedSignature = "";
     let busy = false;
     let batchRunning = Boolean(initial.running);
     let scopeChanged = false;
@@ -56,6 +59,13 @@
     const rowChecks = new Map();
     const browserBtn = btn("Open website browser", "btn primary", openBrowser);
     const scanBtn = btn("Scan folder", "btn", scan);
+    const browserInboxBtn = btn("Browser inbox", "btn", () => {
+      selected.clear();
+      scanId = browserInbox.scanId;
+      candidates = browserInbox.items;
+      renderedSignature = "";
+      renderResults(candidates, browserInbox.thumbnails);
+    });
     const selectAll = btn("Select up to 50", "btn", () => {
       selected.clear();
       for (const item of candidates.slice(0, maxBatch)) selected.add(item.id);
@@ -71,11 +81,11 @@
     const resumeBtn = btn("Resume paused", "btn", () => queueAction("resume"));
     const cancelBtn = btn("Cancel remaining", "btn", () => queueAction("cancel-pending"));
     const panel = h("div", { class: "auto-import-panel" },
-      notice,
+      notice, downloadStatus,
       h("div", { class: "auto-import-actions" }, browserBtn),
       h("div", { class: "auto-import-scope" }, h("strong", { text: initial.vault_title }), h("span", { class: "auto-import-meta", text: "Active destination vault" })),
       field("Local inbox folder (paste the full path)", local),
-      h("div", { class: "auto-import-actions" }, hours, scanBtn),
+      h("div", { class: "auto-import-actions" }, hours, scanBtn, browserInboxBtn),
       h("div", { class: "auto-import-actions" }, selectAll, clear, summary),
       results,
       destination.node,
@@ -97,6 +107,7 @@
       if (scanId) summary.textContent = `${count} selected · ${fmtSize(bytes)}`;
       browserBtn.disabled = busy || scopeChanged;
       scanBtn.disabled = busy || scopeChanged;
+      browserInboxBtn.disabled = busy || scopeChanged || !browserInbox.scanId;
       selectAll.disabled = busy || !candidates.length || scopeChanged;
       clear.disabled = busy || !count;
       startBtn.disabled = busy || batchRunning || scopeChanged || !scanId || !count || !authorized.checked || !destination.input.value.trim();
@@ -106,6 +117,10 @@
     }
 
     function renderResults(items, thumbnails) {
+      const previous = new Map(candidates.map(item => [item.id, item]));
+      const signature = JSON.stringify(items.map(item => [item.id, item.size, item.mtime_ns, item.state]));
+      if (signature === renderedSignature) return;
+      renderedSignature = signature;
       rowChecks.clear();
       results.replaceChildren();
       if (!items.length) {
@@ -123,7 +138,7 @@
           updateControls();
         });
         const dot = item.name.lastIndexOf('.');
-        item.title = dot > 0 ? item.name.slice(0, dot) : item.name;
+        item.title = previous.get(item.id)?.title ?? (dot > 0 ? item.name.slice(0, dot) : item.name);
         const filename = inputEl({ type: "text", value: item.title, maxlength: 140, "aria-label": `New name for ${item.name}` });
         filename.addEventListener("input", () => { item.title = filename.value; });
         const preview = h("div", { class: "auto-import-thumb", "aria-hidden": "true" }, iconNode("play"));
@@ -132,6 +147,7 @@
           photo.addEventListener("error", () => { photo.remove(); });
           preview.append(photo);
         }
+        checkbox.checked = selected.has(item.id);
         results.append(h("div", { class: "auto-import-row" }, checkbox, preview,
           h("div", { class: "auto-import-file" },
             h("span", { class: "auto-import-name", title: item.name, text: item.name }),
@@ -168,6 +184,7 @@
         const data = await api("/api/auto-import/scan", { method: "POST", body: { folder: local.value.trim(), hours: Number(hours.value) } });
         scanId = data.scan_id;
         candidates = data.items || [];
+        renderedSignature = "";
         renderResults(candidates, Boolean(data.thumbnail_available));
         setMessage((data.limited ? "Showing newest 500 matches. Narrow the scan if needed." : `${candidates.length} recent videos found.`) + (!data.thumbnail_available && candidates.length ? " Local previews require Explorer’s optional FFmpeg helper." : ""));
       } catch (error) {
@@ -251,6 +268,26 @@
           stopMonitor();
           return;
         }
+        if (!scanId || scanId === data.inbox_scan_id) {
+          browserInbox = { scanId: data.inbox_scan_id || "", items: data.inbox || [],
+            thumbnails: Boolean(data.thumbnail_available) };
+          if (!scanId || scanId === browserInbox.scanId) {
+            const oldTitles = new Map(candidates.map(item => [item.id, item.title]));
+            scanId = browserInbox.scanId;
+            candidates = browserInbox.items;
+            for (const item of candidates) {
+              if (oldTitles.has(item.id)) item.title = oldTitles.get(item.id);
+            }
+            renderResults(candidates, browserInbox.thumbnails);
+          }
+        }
+        const activeDownloads = (data.inbox_activity || []).filter(item => item.state !== "ready");
+        downloadStatus.textContent = activeDownloads.map(item => {
+          const total = Number(item.total || 0);
+          const received = Number(item.received || 0);
+          const pct = total ? ` ${Math.min(100, Math.round(received * 100 / total))}%` : "";
+          return `${item.name || "Download"}: ${String(item.state || "").replaceAll("_", " ")}${pct}`;
+        }).join(" · ");
         renderQueue(data);
         if (data.running) startTransferPolling();
         else if (!panel.isConnected) { await pollTransfers(); stopMonitor(); }
@@ -264,6 +301,7 @@
     destination.input.addEventListener("input", updateControls);
     openModal({ title: "Auto Downloader", subtitle: "Website browser and local video import", wide: true, content: panel,
       actions: [{ label: "Close", onClick: closeModal }] });
+    renderResults(candidates, false);
     renderQueue(initial);
     monitor = setInterval(refresh, 1800);
   }

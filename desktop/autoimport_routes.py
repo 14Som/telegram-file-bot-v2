@@ -50,7 +50,12 @@ def install(app, *, chat_id, spawn, upload_runner, upload_gate, free_name,
         if queue is None:
             queue = autoimport.ImportQueue(appconfig.HOME / 'auto-import')
             state.auto_import_queue = queue
-        return state, scope, queue
+        inbox = getattr(state, 'auto_import_inbox', None)
+        if inbox is None or inbox.scope != scope:
+            inbox = autoimport.ManagedInbox(
+                appconfig.HOME / 'auto-import' / 'browser-inbox' / f'{scope[0]}-{scope[1]}', scope)
+            state.auto_import_inbox = inbox
+        return state, scope, queue, inbox
 
     def running(state):
         task = getattr(state, 'auto_import_worker', None)
@@ -64,39 +69,48 @@ def install(app, *, chat_id, spawn, upload_runner, upload_gate, free_name,
         state.auto_import_worker = spawn(state, autoimport.run_pending(
             state, queue, scope, scope_for=scope_for,
             upload_root=appconfig.CACHE_DIR / 'uploads', part_size=part_size,
-            free_name=free_name, upload_runner=upload_runner, upload_gate=upload_gate))
+            free_name=free_name, upload_runner=upload_runner, upload_gate=upload_gate,
+            managed_inbox=getattr(state, 'auto_import_inbox', None)))
 
     preview_gate = asyncio.Semaphore(2)
 
     @app.get('/api/auto-import/status')
     async def status(request: Request):
-        state, scope, queue = context(request)
+        state, scope, queue, inbox = context(request)
         jobs = queue.list(scope)
         for job in jobs:
             transfer = state.service.transfers.get(job.get('transfer_id')) or {}
             if job['state'] == 'uploading':
                 job['sent'] = int(transfer.get('sent') or 0)
                 job['transfer_state'] = transfer.get('state') or ''
+        browser = queue.remember_browser(scope, inbox)
         return {'owner': str(scope[0]), 'vault': str(scope[1]), 'vault_title': (state.service.status().get('vault') or {}).get('title') or 'Current vault',
                 'default_folder': str(appconfig.downloads_dir()), 'running': running(state),
+                'inbox_scan_id': browser['scan_id'], 'inbox': browser['items'],
+                'inbox_activity': inbox.activity(),
+                'thumbnail_available': mediatools.tool_path('ffmpeg') is not None,
                 'jobs': jobs, 'max_batch': autoimport.MAX_BATCH}
 
     @app.post('/api/auto-import/browser')
     async def open_browser(body: ScopeBody, request: Request):
-        state, scope, _queue = context(request)
+        state, scope, _queue, inbox = context(request)
         check_scope(body, scope)
         previous = getattr(state, 'manual_browser_process', None)
         if previous is not None and previous.poll() is None:
+            if getattr(state, 'manual_browser_scope', None) != scope:
+                raise HTTPException(409, 'Close the existing website browser before changing account or vault.')
             return {'opened': True, 'already_open': True}
         try:
-            state.manual_browser_process = manual_browser.launch()
+            state.manual_browser_process = manual_browser.launch(inbox=inbox.directory,
+                                                                  owner=scope[0], vault=scope[1])
+            state.manual_browser_scope = scope
         except OSError as exc:
             raise HTTPException(503, 'The website browser could not start.') from exc
         return {'opened': True, 'already_open': False}
 
     @app.post('/api/auto-import/scan')
     async def scan(body: ScanBody, request: Request):
-        state, scope, queue = context(request)
+        state, scope, queue, _inbox = context(request)
         try:
             candidates, limited = await asyncio.to_thread(autoimport.scan_folder, body.folder, body.hours,
                                                           forbidden_root=appconfig.HOME)
@@ -110,7 +124,7 @@ def install(app, *, chat_id, spawn, upload_runner, upload_gate, free_name,
 
     @app.get('/api/auto-import/thumbnail')
     async def thumbnail(request: Request, scan_id: str, item_id: str):
-        state, scope, queue = context(request)
+        state, scope, queue, _inbox = context(request)
         candidate = queue.scan_candidate(scope, scan_id, item_id)
         ffmpeg = mediatools.tool_path('ffmpeg')
         if candidate is None or ffmpeg is None:
@@ -130,7 +144,7 @@ def install(app, *, chat_id, spawn, upload_runner, upload_gate, free_name,
 
     @app.post('/api/auto-import/start')
     async def start(body: StartBody, request: Request):
-        state, scope, queue = context(request)
+        state, scope, queue, _inbox = context(request)
         if running(state):
             raise HTTPException(409, 'Wait for the current import batch to finish.')
         check_scope(body, scope)
@@ -147,7 +161,7 @@ def install(app, *, chat_id, spawn, upload_runner, upload_gate, free_name,
 
     @app.post('/api/auto-import/resume')
     async def resume(body: ScopeBody, request: Request):
-        state, scope, queue = context(request)
+        state, scope, queue, _inbox = context(request)
         check_scope(body, scope)
         if running(state):
             raise HTTPException(409, 'An import batch is already running.')
@@ -157,7 +171,7 @@ def install(app, *, chat_id, spawn, upload_runner, upload_gate, free_name,
 
     @app.post('/api/auto-import/cancel-pending')
     async def cancel_pending(body: ScopeBody, request: Request):
-        _state, scope, queue = context(request)
+        _state, scope, queue, _inbox = context(request)
         check_scope(body, scope)
         queue.cancel_pending(scope)
         return {'cancelled': True}

@@ -10,7 +10,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import uuid
 from urllib.parse import urlsplit
+
+MANAGED_DOWNLOAD_LIMIT = 20 * 1024 * 1024 * 1024
 
 
 def public_web_url(value: str) -> bool:
@@ -42,7 +45,7 @@ def address_url(text: str) -> str:
     return value
 
 
-def launch():
+def launch(*, inbox=None, owner=None, vault=None):
     """Start the app's separate manual browser process without passing website URLs."""
     if os.name != 'nt':
         raise OSError('The embedded website browser requires Windows.')
@@ -55,6 +58,8 @@ def launch():
     else:
         args = [sys.executable, '-m', 'desktop.manual_browser']
         cwd = str(Path(__file__).resolve().parent.parent)
+    if inbox is not None and owner is not None and vault is not None:
+        args += ['--managed-inbox', str(inbox), '--managed-owner', str(owner), '--managed-vault', str(vault)]
     return subprocess.Popen(args, cwd=cwd, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
@@ -79,14 +84,16 @@ def load_webview():
         clr.AddReference(str(interop_dll_path(name)))
 
 
-def browser_window():
+def browser_window(managed_inbox=None, managed_scope=None):
     load_webview()
     from System import Action
     from System.Drawing import Size
     from System.Windows.Forms import (Application, DockStyle, Form, Keys, MessageBox,
-                                      Panel, TextBox, Button, FlowLayoutPanel)
+                                      MessageBoxButtons, DialogResult, Panel, TextBox,
+                                      Button, FlowLayoutPanel)
     from Microsoft.Web.WebView2.Core import (CoreWebView2WebResourceContext,
-                                             CoreWebView2WebResourceRequestSourceKinds)
+                                             CoreWebView2WebResourceRequestSourceKinds,
+                                             CoreWebView2DownloadState)
     from Microsoft.Web.WebView2.WinForms import WebView2, CoreWebView2CreationProperties
     from desktop import appconfig
 
@@ -192,10 +199,78 @@ def browser_window():
             core.LaunchingExternalUriScheme += external_scheme
             core.SourceChanged += changed
             core.HistoryChanged += changed
-            # Use the existing Downloads location without sending anything to Telegram.
-            folder = appconfig.downloads_dir()
-            if folder.resolve() != appconfig.HOME.resolve() and appconfig.HOME.resolve() not in folder.resolve().parents:
-                core.Profile.DefaultDownloadFolderPath = str(folder)
+            if managed_inbox is not None:
+                from desktop.autoimport import ManagedInbox, safe_name, VIDEO_EXTENSIONS
+                inbox = ManagedInbox(managed_inbox, managed_scope)
+                core.Profile.DefaultDownloadFolderPath = str(inbox.directory)
+                form.FormClosed += lambda *_: inbox.abandon_in_progress()
+
+                def download_starting(_, args):
+                    operation = args.DownloadOperation
+                    raw = Path(str(args.ResultFilePath))
+                    if raw.suffix.lower() not in VIDEO_EXTENSIONS:
+                        args.Cancel = True
+                        return
+                    total = int(operation.TotalBytesToReceive or 0)
+                    if total > MANAGED_DOWNLOAD_LIMIT:
+                        args.Cancel = True
+                        return
+                    # Complete the WebView callback only after the modal
+                    # approval runs on the WinForms message loop.
+                    def approve():
+                        def complete():
+                            deferral.Complete()
+                        try:
+                            allowed = MessageBox.Show(
+                                form, 'Allow this website download into Auto Downloader?',
+                                'Approve download', MessageBoxButtons.YesNo) == DialogResult.Yes
+                            if not allowed:
+                                args.Cancel = True
+                                complete()
+                                return
+                            name = safe_name(raw.stem, raw.suffix)
+                            target = inbox.directory / (uuid.uuid4().hex + '-' + name)
+                            args.ResultFilePath = str(target)
+                            args.Handled = True
+                            args.Cancel = False
+                            inbox.record_download(target, state='downloading',
+                                                  received=0, total=total, name=name)
+
+                            def progress(*_):
+                                received = int(operation.BytesReceived or 0)
+                                if received > MANAGED_DOWNLOAD_LIMIT:
+                                    operation.Cancel()
+                                    inbox.record_download(target, state='failed',
+                                                          received=received, total=total, name=name)
+                                else:
+                                    inbox.record_download(target, state='downloading',
+                                                          received=received, total=total, name=name)
+                            def completed(*_):
+                                state = operation.State
+                                if state == CoreWebView2DownloadState.Completed:
+                                    try:
+                                        inbox.register(target, name=name, size=operation.BytesReceived)
+                                    except Exception:
+                                        inbox.record_download(target, state='needs_review', name=name)
+                                elif state == CoreWebView2DownloadState.Interrupted:
+                                    reason = str(operation.InterruptReason).upper()
+                                    outcome = 'cancelled' if any(word in reason for word in
+                                        ('USER_CANCELED', 'USER_CANCELLED', 'CANCEL')) else 'failed'
+                                    inbox.record_download(target, state=outcome, name=name)
+                            operation.BytesReceivedChanged += progress
+                            operation.StateChanged += completed
+                            complete()
+                        except Exception:
+                            args.Cancel = True
+                            complete()
+                    deferral = args.GetDeferral()
+                    form.BeginInvoke(Action(approve))
+                core.DownloadStarting += download_starting
+            else:
+                # Preserve the old behavior for non-managed callers.
+                folder = appconfig.downloads_dir()
+                if folder.resolve() != appconfig.HOME.resolve() and appconfig.HOME.resolve() not in folder.resolve().parents:
+                    core.Profile.DefaultDownloadFolderPath = str(folder)
             reload.Enabled = go.Enabled = True
         except Exception:
             # Never navigate an external page if isolation could not be installed.
@@ -210,8 +285,14 @@ def browser_window():
 def main():
     try:
         load_webview()
+        managed_inbox = None
+        managed_scope = None
+        if '--managed-inbox' in sys.argv:
+            managed_inbox = sys.argv[sys.argv.index('--managed-inbox') + 1]
+            managed_scope = (int(sys.argv[sys.argv.index('--managed-owner') + 1]),
+                             int(sys.argv[sys.argv.index('--managed-vault') + 1]))
         from System.Threading import ApartmentState, Thread, ThreadStart
-        thread = Thread(ThreadStart(browser_window))
+        thread = Thread(ThreadStart(lambda: browser_window(managed_inbox, managed_scope)))
         thread.SetApartmentState(ApartmentState.STA)
         thread.Start()
         thread.Join()

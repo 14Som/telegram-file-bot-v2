@@ -23,6 +23,7 @@ VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}
 CHUNK = 4 * 1024 * 1024
 MAX_SCAN = 500
 MAX_BATCH = 50
+MAX_MANAGED_DOWNLOAD = 20 * 1024 * 1024 * 1024
 MIN_AGE_SECONDS = 10
 SCAN_TTL_SECONDS = 900
 
@@ -168,6 +169,194 @@ def remove_stage(staged, root, job_id):
         pass
 
 
+class ManagedInbox:
+    """Small, scope-bound manifest for files created by the manual browser.
+
+    The browser writes only to this directory and records completion atomically.
+    It never receives a URL, credential, or Explorer session object.
+    """
+    def __init__(self, directory, scope):
+        self.directory = Path(directory).resolve()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.manifest = self.directory / 'manifest.sqlite3'
+        self.scope = tuple(int(x) for x in scope)
+        with closing(sqlite3.connect(self.manifest, timeout=15)) as conn:
+            conn.execute('''CREATE TABLE IF NOT EXISTS downloads (
+                id TEXT PRIMARY KEY, owner INTEGER NOT NULL, vault INTEGER NOT NULL,
+                path TEXT UNIQUE NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL,
+                size INTEGER, mtime_ns INTEGER, modified_at REAL, state TEXT NOT NULL,
+                received INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0)''')
+            conn.execute("UPDATE downloads SET state='needs_review' WHERE owner=? AND vault=? AND state='downloading'",
+                         self.scope)
+            conn.commit()
+
+    def _read(self):
+        with closing(sqlite3.connect(self.manifest, timeout=15)) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute('SELECT * FROM downloads')]
+
+    def _write(self, records):
+        # Kept for migration-free callers; all normal mutations use SQL
+        # upserts below, so browser progress cannot overwrite cleanup.
+        with closing(sqlite3.connect(self.manifest, timeout=15)) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            for record in records:
+                conn.execute('''INSERT INTO downloads
+                    (id,owner,vault,path,source,name,size,mtime_ns,modified_at,state,received,total)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(path) DO UPDATE SET
+                    state=excluded.state,received=excluded.received,total=excluded.total,
+                    size=excluded.size,mtime_ns=excluded.mtime_ns,modified_at=excluded.modified_at,
+                    name=excluded.name''',
+                    tuple(record.get(k) for k in
+                          ('id','owner','vault','path','source','name','size','mtime_ns',
+                           'modified_at','state','received','total')))
+            conn.commit()
+
+    def _safe_path(self, path):
+        candidate = Path(path).resolve()
+        if candidate.parent != self.directory or candidate == self.manifest:
+            raise ValueError('Managed download path is outside the inbox.')
+        return candidate
+
+    def register(self, path, *, name=None, size=None):
+        path = self._safe_path(path)
+        info = regular_file(path)
+        if info.st_size <= 0 or info.st_size > MAX_MANAGED_DOWNLOAD:
+            raise ValueError('Managed download has an invalid size.')
+        suffix = path.suffix.lower()
+        with path.open('rb') as stream:
+            if suffix not in VIDEO_EXTENSIONS or not video_signature(stream.read(16), suffix):
+                raise ValueError('Managed download is not a supported video.')
+        if size is not None and int(size) != info.st_size:
+            raise ValueError('Managed download size changed.')
+        title = Path(str(name or path.stem)).stem
+        with closing(sqlite3.connect(self.manifest, timeout=15)) as conn:
+            previous = conn.execute('SELECT id FROM downloads WHERE path=?', (str(path),)).fetchone()
+        record_id = previous[0] if previous else uuid.uuid4().hex
+        record = {'id': record_id, 'owner': self.scope[0], 'vault': self.scope[1],
+                  'path': str(path), 'source': str(path), 'name': safe_name(title, suffix),
+                  'size': info.st_size, 'mtime_ns': info.st_mtime_ns,
+                  'modified_at': info.st_mtime, 'state': 'ready'}
+        with closing(sqlite3.connect(self.manifest, timeout=15)) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('DELETE FROM downloads WHERE path=?', (str(path),))
+            conn.execute('''INSERT INTO downloads
+                (id,owner,vault,path,source,name,size,mtime_ns,modified_at,state)
+                VALUES(?,?,?,?,?,?,?,?,?,?)''',
+                tuple(record[k] for k in
+                      ('id','owner','vault','path','source','name','size','mtime_ns','modified_at','state')))
+            conn.commit()
+        return record
+
+    def record_download(self, path, *, state, received=0, total=0, name=None):
+        """Record lifecycle updates without making a partial file importable."""
+        path = self._safe_path(path)
+        with closing(sqlite3.connect(self.manifest, timeout=15)) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT id FROM downloads WHERE path=?', (str(path),)).fetchone()
+            if row is None:
+                conn.execute('''INSERT INTO downloads
+                    (id,owner,vault,path,source,name,state,received,total)
+                    VALUES(?,?,?,?,?,?,?,?,?)''',
+                    (uuid.uuid4().hex, self.scope[0], self.scope[1], str(path), str(path),
+                     str(name or path.name)[:180], str(state), max(0, int(received or 0)),
+                     max(0, int(total or 0))))
+            else:
+                conn.execute('''UPDATE downloads SET owner=?,vault=?,state=?,received=?,total=?,
+                                name=COALESCE(NULLIF(?,''),name) WHERE path=?''',
+                             (self.scope[0], self.scope[1], str(state), max(0, int(received or 0)),
+                              max(0, int(total or 0)), str(name or ''), str(path)))
+            conn.commit()
+        record = next((r for r in self._read() if r.get('path') == str(path)), None)
+        return record
+
+    def ready(self):
+        result = []
+        changed = False
+        records = self._read()
+        for record in records:
+            if (record.get('owner'), record.get('vault')) != self.scope or record.get('state') != 'ready':
+                continue
+            try:
+                path = self._safe_path(record['path'])
+                info = regular_file(path)
+                if info.st_size != int(record['size']) or info.st_mtime_ns != int(record['mtime_ns']):
+                    raise ValueError
+                with path.open('rb') as stream:
+                    if not video_signature(stream.read(16), path.suffix.lower()):
+                        raise ValueError
+            except (KeyError, OSError, ValueError, TypeError):
+                with closing(sqlite3.connect(self.manifest, timeout=15)) as conn:
+                    conn.execute('''UPDATE downloads SET state='needs_review'
+                                    WHERE id=? AND owner=? AND vault=? AND state='ready' ''',
+                                 (record.get('id'), self.scope[0], self.scope[1]))
+                    conn.commit()
+                changed = True
+                continue
+            result.append(dict(record))
+        return result
+
+    def activity(self):
+        """Non-secret lifecycle view for the UI; paths are never exposed."""
+        result = []
+        for record in self._read():
+            if (record.get('owner'), record.get('vault')) != self.scope or record.get('state') == 'verified':
+                continue
+            result.append({k: v for k, v in record.items()
+                          if k not in {'path', 'source', 'owner', 'vault', 'mtime_ns'}})
+        return result
+
+    def abandon_in_progress(self):
+        with closing(sqlite3.connect(self.manifest, timeout=15)) as conn:
+            conn.execute("""UPDATE downloads SET state='needs_review'
+                           WHERE owner=? AND vault=? AND state='downloading'""", self.scope)
+            conn.commit()
+
+    def owns(self, path):
+        """Return true only for a manifest-recorded file in this scope."""
+        try:
+            safe = self._safe_path(path)
+        except (OSError, ValueError):
+            return False
+        with closing(sqlite3.connect(self.manifest, timeout=15)) as conn:
+            return conn.execute('''SELECT 1 FROM downloads WHERE path=? AND owner=? AND vault=?
+                                   AND state IN ('ready','downloading','needs_review')''',
+                                (str(safe), self.scope[0], self.scope[1])).fetchone() is not None
+
+    def cleanup(self, path, digest=None):
+        path = self._safe_path(path)
+        records = self._read()
+        match = next((r for r in records if r.get('path') == str(path) and
+                      (r.get('owner'), r.get('vault')) == self.scope and r.get('state') == 'ready'), None)
+        if match is None:
+            return False
+        if digest is not None:
+            actual_hash = hashlib.sha256()
+            with path.open('rb') as stream:
+                for block in iter(lambda: stream.read(CHUNK), b''):
+                    actual_hash.update(block)
+            actual = actual_hash.hexdigest()
+            if actual != digest:
+                return False
+        with closing(sqlite3.connect(self.manifest, timeout=15)) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('''SELECT id FROM downloads WHERE path=? AND owner=? AND vault=?
+                                  AND state='ready' ''',
+                               (str(path), self.scope[0], self.scope[1])).fetchone()
+            if row is None:
+                conn.rollback()
+                return False
+            try:
+                path.unlink()
+            except OSError:
+                conn.rollback()
+                return False
+            result = conn.execute('UPDATE downloads SET state=? WHERE id=?', ('verified', row[0]))
+            conn.commit()
+        return result.rowcount == 1
+
+
 def verify_receipt(transfer, get_item, job, *, split):
     """Conservatively verify the returned catalog records, not just progress."""
     if transfer.get('state') != 'done' or int(transfer.get('sent') or 0) != job['size']:
@@ -200,6 +389,7 @@ class ImportQueue:
         self.staging.mkdir(exist_ok=True)
         self.db = self.directory / 'jobs.sqlite3'
         self.scan = None
+        self.browser_scan = None
         with self.connect() as conn:
             conn.execute('''CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, owner INTEGER NOT NULL, vault INTEGER NOT NULL,
@@ -230,11 +420,26 @@ class ImportQueue:
             return None
         return scan['items'].get(item_id)
 
+    def remember_browser(self, scope, inbox):
+        current = self.browser_scan
+        if not current or current['scope'] != scope or current['expiry'] < time.monotonic():
+            current = {'id': uuid.uuid4().hex, 'scope': scope, 'expiry': time.monotonic() + SCAN_TTL_SECONDS}
+            self.browser_scan = current
+        current['items'] = {item['id']: item for item in inbox.ready()}
+        return {'scan_id': current['id'], 'items': [{k: v for k, v in item.items()
+                if k not in {'source', 'path', 'owner', 'vault', 'mtime_ns'}} for item in current['items'].values()]}
+
     def enqueue(self, scope, scan_id, selected, folder, authorized, max_upload):
         if authorized is not True:
             raise ValueError('Confirm that you may upload the selected files.')
         scan = self.scan
-        if not scan or scan['id'] != scan_id or scan['scope'] != scope or scan['expiry'] < time.monotonic():
+        if scan and scan['id'] == scan_id:
+            pass
+        elif self.browser_scan and self.browser_scan['id'] == scan_id:
+            scan = self.browser_scan
+        else:
+            scan = None
+        if not scan or scan['scope'] != scope or scan['expiry'] < time.monotonic():
             raise ValueError('The scan expired or the active vault changed. Scan again.')
         if not folder or not 1 <= len(selected) <= MAX_BATCH:
             raise ValueError('Choose a destination folder and 1–50 files.')
@@ -252,6 +457,7 @@ class ImportQueue:
         with self.connect() as conn:
             conn.executemany('INSERT INTO jobs(id,owner,vault,folder,source,name,size,mtime_ns,created,state) VALUES(?,?,?,?,?,?,?,?,?,?)', jobs)
         self.scan = None
+        self.browser_scan = None
         return [job[0] for job in jobs]
 
     def list(self, scope):
@@ -324,7 +530,7 @@ def _cleanup_upload_copy(target, root):
 
 
 async def run_pending(state, queue, scope, *, scope_for, upload_root, part_size,
-                      free_name, upload_runner, upload_gate):
+                      free_name, upload_runner, upload_gate, managed_inbox=None):
     """Single worker. Calls the existing runner; no second Telegram session."""
     while True:
         if scope_for(state) != scope:
@@ -374,6 +580,15 @@ async def run_pending(state, queue, scope, *, scope_for, upload_root, part_size,
                 await asyncio.to_thread(remove_stage, staged, queue.staging, job_id)
             except OSError:
                 pass
+            if managed_inbox is not None and managed_inbox.owns(job['source']):
+                try:
+                    cleaned = await asyncio.to_thread(managed_inbox.cleanup, job['source'], digest)
+                    if not cleaned:
+                        queue.update(job_id, state='needs_review',
+                                     error='Verified receipt exists but managed download cleanup needs review.')
+                except (OSError, ValueError):
+                    queue.update(job_id, state='needs_review',
+                                 error='Verified receipt exists but managed download cleanup needs review.')
         except Exception as exc:
             if transfer_id and not started:
                 state.service.transfers.pop(transfer_id, None)

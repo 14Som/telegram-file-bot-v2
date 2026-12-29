@@ -27,7 +27,7 @@ PROJECT_DIR = (
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-if __name__ == '__main__' and sys.argv[1:] == ['--manual-browser']:
+if __name__ == '__main__' and sys.argv[1:2] == ['--manual-browser']:
     from desktop.manual_browser import main as browser_main
     browser_main()
     raise SystemExit(0)

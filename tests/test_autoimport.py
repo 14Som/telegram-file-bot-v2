@@ -192,6 +192,30 @@ class AutoImportTests(unittest.TestCase):
         transfer['item_ids'] = [1]
         with self.assertRaises(ValueError): ai.verify_receipt(transfer, rows.get, job, split=True)
 
+    def test_managed_inbox_requires_signature_and_scopes_receipt_cleanup(self):
+        managed = ai.ManagedInbox(self.root / 'managed', self.scope)
+        managed_video = managed.directory / 'owned.mp4'
+        managed_video.write_bytes(self.data)
+        record = managed.register(managed_video, name='owned')
+        self.assertEqual(record['state'], 'ready')
+        self.assertEqual(managed.ready()[0]['source'], str(managed_video))
+        other = ai.ManagedInbox(self.root / 'managed', (10, 99))
+        self.assertEqual(other.ready(), [])
+        self.assertFalse(other.cleanup(managed_video))
+        self.assertTrue(managed_video.is_file())
+        self.assertTrue(managed.cleanup(managed_video))
+        self.assertFalse(managed_video.exists())
+
+    def test_managed_inbox_rejects_incomplete_or_tampered_download(self):
+        managed = ai.ManagedInbox(self.root / 'managed', self.scope)
+        partial = managed.directory / 'partial.mp4'
+        managed.record_download(partial, state='downloading', received=4, total=100, name='partial')
+        self.assertEqual(managed.ready(), [])
+        partial.write_bytes(b'<html>not video</html>')
+        managed.record_download(partial, state='ready', received=20, total=20, name='partial')
+        self.assertEqual(managed.ready(), [])
+        self.assertEqual(managed.activity()[0]['state'], 'needs_review')
+
 
 if __name__ == '__main__':
     unittest.main()
