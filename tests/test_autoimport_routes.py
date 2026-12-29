@@ -117,6 +117,20 @@ class RouteTests(unittest.TestCase):
             self.app.state.service.vault = 33
             self.assertEqual(self.client.get('/api/auto-import/thumbnail', params=params).status_code, 404)
 
+    def test_browser_launch_once_and_scope_protection(self):
+        body = {'owner': '11', 'vault': '22'}
+        with patch.object(autoimport_routes.manual_browser, 'launch') as launch:
+            launch.return_value.poll.return_value = None
+            response = self.client.post('/api/auto-import/browser', json=body)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {'opened': True, 'already_open': False})
+            self.assertTrue(self.client.post('/api/auto-import/browser', json=body).json()['already_open'])
+            self.assertEqual(launch.call_count, 1)
+            self.app.state.service.vault = 33
+            self.assertEqual(self.client.post('/api/auto-import/browser', json=body).status_code, 409)
+            self.app.state.locked = True
+            self.assertEqual(self.client.post('/api/auto-import/browser', json=body).status_code, 409)
+            self.assertEqual(launch.call_count, 1)
 
 
 if __name__ == '__main__':

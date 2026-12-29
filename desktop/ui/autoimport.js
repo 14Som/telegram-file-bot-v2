@@ -40,7 +40,7 @@
       h("option", { value: "168", text: "Last 7 days" }));
     const destination = libraryFolderInput("Destination folder", S.folder || "Videos/Imports", "auto-import-folders");
     destination.input.maxLength = 180;
-    const notice = h("p", { class: "modal-note", text: "Scan completed-looking local video files by modification time. Website downloads must be initiated separately. Original files are kept." });
+    const notice = h("p", { class: "modal-note", text: "Open a website in Explorer’s separate browser window. You control navigation and any downloads. Return here to scan the finished local videos. Original files are kept." });
     const results = h("div", { class: "auto-import-list", "aria-label": "Scan results" });
     const queue = h("div", { class: "auto-import-list", "aria-label": "Import queue" });
     const summary = h("span", { class: "auto-import-meta", role: "status", text: "Choose an inbox folder and scan." });
@@ -54,6 +54,7 @@
     let scopeChanged = false;
     let requestInFlight = false;
     const rowChecks = new Map();
+    const browserBtn = btn("Open website browser", "btn primary", openBrowser);
     const scanBtn = btn("Scan folder", "btn", scan);
     const selectAll = btn("Select up to 50", "btn", () => {
       selected.clear();
@@ -71,6 +72,7 @@
     const cancelBtn = btn("Cancel remaining", "btn", () => queueAction("cancel-pending"));
     const panel = h("div", { class: "auto-import-panel" },
       notice,
+      h("div", { class: "auto-import-actions" }, browserBtn),
       h("div", { class: "auto-import-scope" }, h("strong", { text: initial.vault_title }), h("span", { class: "auto-import-meta", text: "Active destination vault" })),
       field("Local inbox folder (paste the full path)", local),
       h("div", { class: "auto-import-actions" }, hours, scanBtn),
@@ -93,6 +95,7 @@
       const count = selected.size;
       const bytes = candidates.filter(item => selected.has(item.id)).reduce((sum, item) => sum + item.size, 0);
       if (scanId) summary.textContent = `${count} selected · ${fmtSize(bytes)}`;
+      browserBtn.disabled = busy || scopeChanged;
       scanBtn.disabled = busy || scopeChanged;
       selectAll.disabled = busy || !candidates.length || scopeChanged;
       clear.disabled = busy || !count;
@@ -136,6 +139,17 @@
             filename)));
       }
       updateControls();
+    }
+
+    async function openBrowser() {
+      if (busy || scopeChanged) return;
+      busy = true;
+      updateControls();
+      try {
+        const result = await api("/api/auto-import/browser", { method: "POST", body: { owner: intendedOwner, vault: intendedVault } });
+        setMessage(result.already_open ? "Website browser is already open. Select its window from the taskbar." : "Website browser is opening in a separate Explorer window.");
+      } catch (error) { setMessage(error.message, true); }
+      finally { busy = false; updateControls(); }
     }
 
     async function scan() {
@@ -248,7 +262,7 @@
 
     authorized.addEventListener("change", updateControls);
     destination.input.addEventListener("input", updateControls);
-    openModal({ title: "Auto Downloader", subtitle: "Local video import", wide: true, content: panel,
+    openModal({ title: "Auto Downloader", subtitle: "Website browser and local video import", wide: true, content: panel,
       actions: [{ label: "Close", onClick: closeModal }] });
     renderQueue(initial);
     monitor = setInterval(refresh, 1800);

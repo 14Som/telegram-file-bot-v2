@@ -23,7 +23,7 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_autoimport*.py' -v
       - name: Check code syntax
         run: |
-          python -m py_compile desktop/autoimport.py desktop/autoimport_routes.py desktop/server.py desktop/tg.py
+          python -m py_compile desktop/manual_browser.py desktop/native.py desktop/autoimport.py desktop/autoimport_routes.py desktop/server.py desktop/tg.py
           node --check desktop/ui/autoimport.js
       - name: Build preview executable
         run: python -m PyInstaller --clean --noconfirm TelegramFileExplorer.spec

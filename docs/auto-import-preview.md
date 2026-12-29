@@ -1,15 +1,16 @@
 # Auto Downloader: local video import preview
 
-This desktop-only feature organizes videos that you have already downloaded and are entitled to store. It does not scrape websites, resolve streaming links, or run a hidden browser.
+This desktop-only feature organizes videos that you have already downloaded and are entitled to store. It includes a separate manual website browser; it does not scrape sites, resolve streaming links or automate downloads.
 
 ## Use the preview
 
 1. Unlock Explorer, sign in, and select the intended vault.
 2. Open **Auto Downloader** from the sidebar.
-3. Enter a local inbox folder and choose a scan period (24 hours by default).
-4. Scan. Review files, modification times, sizes and local thumbnails. Thumbnails require Explorer's installed optional FFmpeg helper; a play icon appears if a preview cannot be generated.
-5. Select up to 50 files, optionally edit their names, choose a destination folder, and confirm permission to store them.
-6. Click **Upload selected**. Explorer uses its normal transfer pipeline. Keep Explorer open while the queue runs. Use Transfers for active transfer controls.
+3. Click **Open website browser** to open an Explorer-owned WebView2 window with an address bar, Back, Forward and Reload. Enter a public website address yourself. Use normal browser controls and only download items you have permission to download. Close or switch back to Explorer when ready.
+4. Enter a local inbox folder and choose a scan period (24 hours by default).
+5. Scan. Review files, modification times, sizes and local thumbnails. Thumbnails require Explorer's installed optional FFmpeg helper; a play icon appears if a preview cannot be generated.
+6. Select up to 50 files, optionally edit their names, choose a destination folder, and confirm permission to store them.
+7. Click **Upload selected**. Explorer uses its normal transfer pipeline. Keep Explorer open while the queue runs. Use Transfers for active transfer controls.
 
 ## Reliability and limits
 
@@ -19,7 +20,9 @@ This desktop-only feature organizes videos that you have already downloaded and 
 - Account, vault and destination folder are pinned when a batch is selected. Pending jobs pause on a vault change or restart. Review interrupted uploads before retrying; they may already exist in the vault.
 - The importer checks its own previous uploads in the same destination by SHA-256. This is not a duplicate search of your entire vault.
 - Preview images are generated locally, on demand, and not saved permanently by the importer. No source URLs, provider names, or credentials are configured in the feature.
-- The current preview does not include a website adapter. Future source adapters require a permitted API or feed and download rights.
+- The browser does not accept local file URLs, literal IP addresses, local hostnames or nonstandard ports. It has its own local browser profile, no Telegram bridge, and no website names or URLs in repository configuration. User-initiated popup links are opened in the browser; unrequested popups are blocked.
+- The browser remains separate from the authenticated Explorer interface. Closing the browser during active downloads may interrupt them. Browser history and cookies can remain on this PC in its separate profile; no website is selected or accessed by this feature until you type an address.
+- The current preview does not include an automated website adapter.
 
 ## Validation
 

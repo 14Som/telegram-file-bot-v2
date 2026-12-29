@@ -5,7 +5,7 @@ import asyncio
 from fastapi import HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from . import appconfig, autoimport, mediatools
+from . import appconfig, autoimport, manual_browser, mediatools
 from .catalog import clean_folder_path
 
 
@@ -80,6 +80,19 @@ def install(app, *, chat_id, spawn, upload_runner, upload_gate, free_name,
         return {'owner': str(scope[0]), 'vault': str(scope[1]), 'vault_title': (state.service.status().get('vault') or {}).get('title') or 'Current vault',
                 'default_folder': str(appconfig.downloads_dir()), 'running': running(state),
                 'jobs': jobs, 'max_batch': autoimport.MAX_BATCH}
+
+    @app.post('/api/auto-import/browser')
+    async def open_browser(body: ScopeBody, request: Request):
+        state, scope, _queue = context(request)
+        check_scope(body, scope)
+        previous = getattr(state, 'manual_browser_process', None)
+        if previous is not None and previous.poll() is None:
+            return {'opened': True, 'already_open': True}
+        try:
+            state.manual_browser_process = manual_browser.launch()
+        except OSError as exc:
+            raise HTTPException(503, 'The website browser could not start.') from exc
+        return {'opened': True, 'already_open': False}
 
     @app.post('/api/auto-import/scan')
     async def scan(body: ScanBody, request: Request):
