@@ -1328,6 +1328,7 @@ let pendingVault = null;
 let unlockPin = "";
 
 function restoreLockView() {
+  $("lockOverlay").classList.remove("chooser-mode");
   clearInterval(recoveryTimer);
   recoveryTimer = null;
   pinBuffer = "";
@@ -1365,12 +1366,14 @@ function showLock() {
 }
 
 function hideLock() {
+  $("lockOverlay").classList.remove("chooser-mode");
   $("lockOverlay").hidden = true;
   clearInterval(recoveryTimer);
   recoveryTimer = null;
 }
 
 function backToPin() {
+  $("lockOverlay").classList.remove("chooser-mode");
   pinBuffer = "";
   renderLockDots();
   $("lockTitle").textContent = "Enter your PIN";
@@ -1457,6 +1460,7 @@ function chooseLockVault(entry) {
 }
 
 async function showLockVaults() {
+  $("lockOverlay").classList.add("chooser-mode");
   pinBuffer = "";
   renderLockDots();
   $("lockDots").hidden = true;
@@ -1481,6 +1485,7 @@ async function showLockVaults() {
 }
 
 function showRecovery() {
+  $("lockOverlay").classList.remove("chooser-mode");
   pinBuffer = "";
   renderLockDots();
   $("lockDots").hidden = true;
@@ -10495,7 +10500,7 @@ function handleKeydown(event) {
 /* ---------------------------------------------------------- scrollbars */
 const SCROLLBAR_TARGETS = [
   ".sidebar", "#content", ".preview-scroll", ".vault-list", ".upload-list",
-  ".modal-body", ".channel-list", ".lock-vault-list", ".login-card",
+  ".modal-body", ".channel-list", ".login-card",
   ".text-preview", ".viewer-stage pre", ".picker-tree", ".star-note",
   ".star-pick-list", ".star-portrait-scroll", ".movie-cast", ".movie-results",
   ".check-list", ".batch-preview"

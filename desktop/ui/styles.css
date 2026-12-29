@@ -1,4 +1,4 @@
-:root {
+﻿:root {
   --bg: #f5f6f8;
   --panel: #ffffff;
   --panel-2: #fbfbfc;
@@ -266,7 +266,6 @@ a { color: var(--accent); }
 [data-overlayscrollbars~=host].login-card,
 [data-overlayscrollbars~=host].picker-tree,
 [data-overlayscrollbars~=host].channel-list,
-[data-overlayscrollbars~=host].lock-vault-list,
 [data-overlayscrollbars~=host].star-pick-list,
 [data-overlayscrollbars~=host].movie-cast,
 [data-overlayscrollbars~=host].movie-results,
@@ -285,7 +284,6 @@ a { color: var(--accent); }
 }
 .picker-tree > [data-overlayscrollbars-viewport] { gap: 1px; }
 .channel-list > [data-overlayscrollbars-viewport],
-.lock-vault-list > [data-overlayscrollbars-viewport],
 .star-pick-list > [data-overlayscrollbars-viewport],
 .movie-results > [data-overlayscrollbars-viewport],
 .check-list > [data-overlayscrollbars-viewport],
@@ -293,7 +291,6 @@ a { color: var(--accent); }
   display: grid;
 }
 .channel-list > [data-overlayscrollbars-viewport] { gap: 5px; }
-.lock-vault-list > [data-overlayscrollbars-viewport] { gap: 6px; }
 .star-pick-list > [data-overlayscrollbars-viewport] { gap: 5px; }
 .movie-results > [data-overlayscrollbars-viewport] { gap: 5px; }
 .check-list > [data-overlayscrollbars-viewport] { gap: 2px; }
@@ -3055,6 +3052,14 @@ a { color: var(--accent); }
   padding: 24px;
   background: var(--bg);
 }
+.overlay.lock.chooser-mode {
+  place-items: center;
+  align-content: safe center;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.overlay.lock.chooser-mode::-webkit-scrollbar { display: none; }
+.overlay.lock.chooser-mode .lock-card { margin: 0 auto; }
 .lock-card {
   width: min(330px, 100%);
   background: var(--panel);
@@ -3138,7 +3143,7 @@ a { color: var(--accent); }
 .lock-vault-caret svg { width: 14px; height: 14px; transform: rotate(90deg); }
 .lock-vault-note { margin: 6px 0 0; color: var(--muted); font-size: 10.5px; line-height: 1.4; }
 .lock-vaults { margin-top: 14px; display: grid; gap: 8px; text-align: left; }
-.lock-vault-list { display: grid; gap: 6px; max-height: 250px; overflow: auto; margin: 0 -4px; padding: 0 4px; }
+.lock-vault-list { display: grid; gap: 6px; margin: 0 -4px; padding: 0 4px; }
 .lock-vault-row {
   display: flex;
   align-items: center;

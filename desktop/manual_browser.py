@@ -137,12 +137,14 @@ def load_webview():
 def browser_window(managed_inbox=None, managed_scope=None):
     load_webview()
     from System import Action
-    from System.Drawing import Size
+    from System.Drawing import Size, Color, Font, Point, Rectangle, Region
     from System.Windows.Forms import (Application, DockStyle, Form, Keys, MessageBox,
                                       MessageBoxButtons, DialogResult, Panel, TextBox,
                                        Button, FlowLayoutPanel, ComboBox, AutoCompleteMode,
                                        AutoCompleteSource, AutoCompleteStringCollection,
-                                       Clipboard, ContextMenuStrip, ToolStripMenuItem, ToolTip)
+                                       Clipboard, ContextMenuStrip, ToolStripMenuItem, ToolStripSeparator, ToolTip,
+                                       FlatStyle, Label, BorderStyle, Padding)
+    from System.Drawing.Drawing2D import GraphicsPath
     from Microsoft.Web.WebView2.Core import (CoreWebView2WebResourceContext,
                                              CoreWebView2WebResourceRequestSourceKinds,
                                              CoreWebView2DownloadState, CoreWebView2EnvironmentOptions, CoreWebView2Environment)
@@ -150,27 +152,67 @@ def browser_window(managed_inbox=None, managed_scope=None):
     from desktop import appconfig
     from desktop.browser_store import BrowserStore
     from desktop import browser_panels, browser_extensions
+    from desktop.browser_motion import style_button, set_button_state, style_surface, reveal, set_motion_enabled
 
     form = Form()
     form.KeyPreview = True
     form.Text = 'Website Browser | Telegram File Explorer'
     form.Size = Size(1250, 850)
     form.MinimumSize = Size(720, 480)
+    form.BackColor = Color.FromArgb(9, 14, 28)
+    form.ForeColor = Color.FromArgb(239, 244, 255)
+    form.Font = Font("Segoe UI", 9.0)
+
+    def round_control(control, radius=8):
+        def reshape(*_):
+            width, height = max(2, int(control.Width)), max(2, int(control.Height))
+            diameter = min(radius * 2, width, height)
+            path = GraphicsPath()
+            path.AddArc(Rectangle(0, 0, diameter, diameter), 180, 90)
+            path.AddArc(Rectangle(width - diameter, 0, diameter, diameter), 270, 90)
+            path.AddArc(Rectangle(width - diameter, height - diameter, diameter, diameter), 0, 90)
+            path.AddArc(Rectangle(0, height - diameter, diameter, diameter), 90, 90)
+            path.CloseFigure()
+            previous = control.Region
+            control.Region = Region(path)
+            path.Dispose()
+            if previous is not None:
+                previous.Dispose()
+        control.Resize += reshape
+        reshape()
+        return control
+
     toolbar = Panel()
     toolbar.Dock = DockStyle.Top
-    toolbar.Height = 154
+    toolbar.Height = 140
+    toolbar.TabIndex = 0
+    toolbar.BackColor = Color.FromArgb(15, 24, 45)
     tools = FlowLayoutPanel()
     tools.Dock = DockStyle.Top
-    tools.Height = 72
-    tools.AutoScroll = True
+    tools.Height = 52
+    tools.TabIndex = 2
+    tools.AutoScroll = False
+    tools.WrapContents = False
+    tools.Padding = Padding(6, 4, 6, 4)
     navigation_bar = Panel()
     navigation_bar.Dock = DockStyle.Top
-    navigation_bar.Height = 32
+    navigation_bar.Height = 36
+    navigation_bar.TabIndex = 1
+    navigation_bar.BackColor = Color.FromArgb(20, 31, 56)
+    navigation_buttons = FlowLayoutPanel()
+    navigation_buttons.Dock = DockStyle.Left
+    navigation_buttons.Width = 252
+    navigation_buttons.Height = 36
+    navigation_buttons.TabIndex = 0
+    navigation_buttons.WrapContents = False
+    navigation_buttons.Padding = Padding(6, 3, 0, 0)
     tab_strip = FlowLayoutPanel()
-    tab_strip.Dock = DockStyle.Bottom
+    tab_strip.Dock = DockStyle.Top
     tab_strip.Height = 48
+    tab_strip.TabIndex = 0
     tab_strip.WrapContents = False
     tab_strip.AutoScroll = True
+    tab_strip.BackColor = Color.FromArgb(15, 24, 45)
     tab_tip = ToolTip()
     tab_manager = BrowserTabManager()
     first_tab = None
@@ -178,22 +220,40 @@ def browser_window(managed_inbox=None, managed_scope=None):
     tab_buttons = {}
     tool_buttons = []
     address = TextBox()
+    address.AccessibleName = 'Website address'
+    address.TabIndex = 1
     address.Dock = DockStyle.Fill
+    address.BackColor = Color.FromArgb(29, 42, 70)
+    address.ForeColor = Color.FromArgb(239, 244, 255)
+    address.BorderStyle = BorderStyle.FixedSingle
+    round_control(address, 10)
     address.AutoCompleteMode = AutoCompleteMode.SuggestAppend
     address.AutoCompleteSource = AutoCompleteSource.CustomSource
     address_suggestions = AutoCompleteStringCollection()
     address.AutoCompleteCustomSource = address_suggestions
     go = Button()
     go.Text = 'Go'
+    go.TabIndex = 3
     go.Dock = DockStyle.Right
     go.Width = 70
+    go.FlatStyle = FlatStyle.Flat
+    go.FlatAppearance.BorderSize = 0
+    go.BackColor = Color.FromArgb(73, 103, 255)
+    go.ForeColor = Color.FromArgb(245, 248, 255)
+    round_control(go, 8)
+    style_button(go, "primary")
     search_provider = ComboBox()
     search_provider.Width = 105
+    search_provider.AccessibleName = 'Web search provider'
+    search_provider.TabIndex = 2
     search_provider.Items.Add('Search off')
     search_provider.Items.Add('DuckDuckGo')
     search_provider.Items.Add('Bing')
+    search_provider.BackColor = Color.FromArgb(29, 42, 70)
+    search_provider.ForeColor = Color.FromArgb(239, 244, 255)
 
     view_panel = Panel()
+    view_panel.TabIndex = 1
     view_panel.Dock = DockStyle.Fill
     browser = WebView2()
     browser.Dock = DockStyle.Fill
@@ -214,6 +274,7 @@ def browser_window(managed_inbox=None, managed_scope=None):
     profile.mkdir(parents=True, exist_ok=True)
     props.UserDataFolder = str(profile)
     store = BrowserStore(profile)
+    set_motion_enabled(bool(store.setting('browser_animations', True)))
     previous_session.extend(
         record['url'] for record in store.setting('session_tabs', [])
         if isinstance(record, dict) and public_web_url(str(record.get('url', '')))
@@ -248,6 +309,15 @@ def browser_window(managed_inbox=None, managed_scope=None):
         button = Button()
         button.Text = label
         button.Width = 74
+        button.Height = 28
+        button.Margin = Padding(3, 3, 3, 3)
+        button.FlatStyle = FlatStyle.Flat
+        button.FlatAppearance.BorderSize = 0
+        button.FlatAppearance.MouseOverBackColor = Color.FromArgb(48, 65, 112)
+        button.BackColor = Color.FromArgb(25, 39, 68)
+        button.ForeColor = Color.FromArgb(239, 244, 255)
+        round_control(button, 7)
+        style_button(button, "secondary")
         button.Enabled = False
         tool_buttons.append(button)
         button.Click += lambda *_: action()
@@ -328,19 +398,14 @@ def browser_window(managed_inbox=None, managed_scope=None):
         return browser_extensions.show_extensions(form, active_view[0].CoreWebView2.Profile, profile)
     star = add_button('★', bookmark_current)
     bookmarks = add_button('Bookmarks', show_bookmarks)
+    bookmarks.Width = 99
     history = add_button('History', show_history)
-    search = add_button('Search', search_current)
     def start_find():
         core = active_view[0].CoreWebView2
         if core is not None:
             browser_panels.show_find(form, core)
 
-    find = add_button('Find', start_find)
-    zoom_out = add_button('Zoom −', lambda: setattr(active_view[0], 'ZoomFactor', max(.5, active_view[0].ZoomFactor - .1)))
-    zoom_reset = add_button('Zoom 100%', lambda: setattr(active_view[0], 'ZoomFactor', 1.0))
-    zoom_in = add_button('Zoom +', lambda: setattr(active_view[0], 'ZoomFactor', min(3.0, active_view[0].ZoomFactor + .1)))
     downloads = add_button('Downloads', show_downloads)
-    extensions = add_button('Extensions', show_extensions)
     popup_indicator = add_button('Popups (0)', lambda: None)
 
     def refresh_download_count():
@@ -349,9 +414,11 @@ def browser_window(managed_inbox=None, managed_scope=None):
             for key, operation in download_operations.items()
         )
         downloads.Text = f'Downloads ({count})' if count else 'Downloads'
+        set_button_state(downloads, activity=bool(count))
 
     downloads.Width = 105
-    zoom_reset.Width = 92
+    popup_indicator.Width = 90
+    star.AccessibleName = 'Save or edit a bookmark'
     tab_tip.SetToolTip(star, 'Save or edit a bookmark (Ctrl+D)')
     tab_tip.SetToolTip(downloads, 'Website downloads (Ctrl+J)')
     def key_down(_, e):
@@ -406,6 +473,12 @@ def browser_window(managed_inbox=None, managed_scope=None):
     plus.Text = '+ New tab'
     plus.AccessibleName = 'New tab'
     plus.Width = 80
+    plus.Height = 28
+    plus.FlatStyle = FlatStyle.Flat
+    plus.FlatAppearance.BorderSize = 0
+    plus.BackColor = Color.FromArgb(73, 103, 255)
+    plus.ForeColor = Color.FromArgb(245, 248, 255)
+    round_control(plus, 8)
     plus.Click += lambda *_: new_tab()
     tab_strip.Controls.Add(plus)
 
@@ -420,11 +493,21 @@ def browser_window(managed_inbox=None, managed_scope=None):
             if button is None:
                 button = Button()
                 button.Width = 142
+                button.Height = 30
+                button.FlatStyle = FlatStyle.Flat
+                button.FlatAppearance.BorderSize = 0
+                button.FlatAppearance.MouseOverBackColor = Color.FromArgb(48, 65, 112)
+                button.BackColor = Color.FromArgb(20, 31, 56)
+                button.ForeColor = Color.FromArgb(239, 244, 255)
+                round_control(button, 8)
+                style_button(button, "tab")
                 button.Click += lambda _, __, key=tab_id: select_tab(key)
                 tab_buttons[tab_id] = button
                 tab_strip.Controls.Add(button)
             prefix = '* ' if tab['loading'] else '• ' if tab_id == tab_manager.active else ''
             button.Text = prefix + (tab['title'] or 'New tab')[:25]
+            button.ForeColor = Color.FromArgb(245, 248, 255) if tab_id == tab_manager.active else Color.FromArgb(239, 244, 255)
+            set_button_state(button, selected=tab_id == tab_manager.active, activity=bool(tab['loading']))
             tab_tip.SetToolTip(button, tab['title'] or 'New tab')
 
     def select_tab(tab_id):
@@ -482,19 +565,28 @@ def browser_window(managed_inbox=None, managed_scope=None):
 
     def show_start_page():
         if start_panel[0] is None:
-            start_panel[0] = browser_panels.build_start_page(store, open_address, restore_session)
+            start_panel[0] = browser_panels.build_start_page(
+                store, open_address, restore_session,
+                lambda: (address.Focus(), address.SelectAll()),
+            )
             start_panel[0].Dock = DockStyle.Fill
             view_panel.Controls.Add(start_panel[0])
-        start_panel[0].Visible = True
+        active_view[0].Visible = False
         start_panel[0].BringToFront()
+        if bool(store.setting('browser_animations', True)):
+            reveal(start_panel[0])
+        else:
+            start_panel[0].Visible = True
 
     def update_start_page():
         tab = tab_manager.current()
         if tab and tab.get('url') == 'about:blank':
             address.Text = ''
             show_start_page()
-        elif start_panel[0] is not None:
-            start_panel[0].Visible = False
+        else:
+            active_view[0].Visible = True
+            if start_panel[0] is not None:
+                start_panel[0].Visible = False
 
     def restore_session():
         if not previous_session:
@@ -541,20 +633,48 @@ def browser_window(managed_inbox=None, managed_scope=None):
         if tab:
             new_tab(tab['url'])
 
-    close_button = Button()
-    close_button.Text = 'Close tab'
-    close_button.Width = 74
-    close_button.Click += lambda *_: close_tab()
-    reopen_button = Button()
-    reopen_button.Text = 'Reopen'
-    reopen_button.Width = 66
-    reopen_button.Click += lambda *_: reopen_tab()
-    tools.Controls.Add(close_button)
-    tools.Controls.Add(reopen_button)
+    more_menu = ContextMenuStrip()
+    animations_item = ToolStripMenuItem('Browser animations')
+    animations_item.CheckOnClick = True
+    animations_item.Checked = bool(store.setting('browser_animations', True))
+    def toggle_animations(*_):
+        enabled = bool(animations_item.Checked)
+        store.set_setting('browser_animations', enabled)
+        set_motion_enabled(enabled)
+    animations_item.Click += toggle_animations
+    more_menu.Items.Add(animations_item)
+    more_menu.Items.Add(ToolStripSeparator())
+    def more_item(label, action):
+        item = ToolStripMenuItem(label)
+        item.Click += lambda *_: action()
+        more_menu.Items.Add(item)
+        return item
+    more_item('Search', search_current)
+    more_menu.Items.Add(ToolStripSeparator())
+    more_item('Find in page', start_find)
+    more_item('Zoom out', lambda: setattr(active_view[0], 'ZoomFactor', max(.5, active_view[0].ZoomFactor - .1)))
+    more_item('Reset zoom to 100%', lambda: setattr(active_view[0], 'ZoomFactor', 1.0))
+    more_item('Zoom in', lambda: setattr(active_view[0], 'ZoomFactor', min(3.0, active_view[0].ZoomFactor + .1)))
+    more_menu.Items.Add(ToolStripSeparator())
+    more_item('Extensions', show_extensions)
+    more_item('Close tab', lambda: close_tab())
+    more_item('Reopen closed tab', reopen_tab)
+    more_button = add_button('More', lambda: more_menu.Show(more_button, 0, more_button.Height))
+    more_button.Width = 58
+    more_button.AccessibleName = 'More browser actions'
+    tools.Controls.Clear()
+    for control in (star, bookmarks, history, downloads, popup_indicator, more_button):
+        tools.Controls.Add(control)
+    for control in (back, forward, reload):
+        navigation_buttons.Controls.Add(control)
     search_provider.Dock = DockStyle.Right
     navigation_bar.Controls.Add(address)
     navigation_bar.Controls.Add(search_provider)
     navigation_bar.Controls.Add(go)
+    navigation_bar.Controls.Add(navigation_buttons)
+    style_surface(toolbar, "chrome")
+    style_surface(navigation_bar, "chrome")
+    style_surface(tab_strip, "chrome")
     toolbar.Controls.Add(tools)
     toolbar.Controls.Add(navigation_bar)
     toolbar.Controls.Add(tab_strip)
@@ -620,8 +740,10 @@ def browser_window(managed_inbox=None, managed_scope=None):
             if tab is not None:
                 tab['loading'] = True
                 render_tabs()
-            if active_view[0] is view and start_panel[0] is not None:
-                start_panel[0].Visible = False
+            if active_view[0] is view:
+                view.Visible = True
+                if start_panel[0] is not None:
+                    start_panel[0].Visible = False
                 reload.Enabled = True
                 reload.Text = 'Stop'
 

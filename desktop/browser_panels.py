@@ -9,18 +9,66 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
+try:
+    from desktop.browser_motion import style_button, style_surface, style_list
+except ImportError:
+    def style_button(button, variant="secondary"):
+        return button
+    def style_surface(panel, variant="card"):
+        return panel
+    def style_list(list_control):
+        return list_control
+
 
 def _forms():
     import clr
     clr.AddReference("System.Windows.Forms")
     clr.AddReference("System.Drawing")
-    from System.Drawing import Size
+    from System.Drawing import Size, Color, Font, Rectangle, Region, ContentAlignment
     from System.Windows.Forms import (
         Button, CheckBox, ComboBox, DockStyle, FlowLayoutPanel, Form, Label,
         ListBox, ListView, ListViewGroup, ListViewItem, MessageBox, Panel, TextBox,
-        Timer, View,
+        ColumnStyle, SizeType, TableLayoutPanel, Timer, View, FlatStyle, BorderStyle, Padding,
     )
+    from System.Drawing.Drawing2D import GraphicsPath
     return locals()
+
+
+def _round(control, f, radius=8):
+    def reshape(*_):
+        width, height = max(2, int(control.Width)), max(2, int(control.Height))
+        diameter = min(radius * 2, width, height)
+        path = f["GraphicsPath"]()
+        path.AddArc(f["Rectangle"](0, 0, diameter, diameter), 180, 90)
+        path.AddArc(f["Rectangle"](width - diameter, 0, diameter, diameter), 270, 90)
+        path.AddArc(f["Rectangle"](width - diameter, height - diameter, diameter, diameter), 0, 90)
+        path.AddArc(f["Rectangle"](0, height - diameter, diameter, diameter), 90, 90)
+        path.CloseFigure()
+        previous = control.Region
+        control.Region = f["Region"](path)
+        path.Dispose()
+        if previous is not None:
+            previous.Dispose()
+    control.Resize += reshape
+    reshape()
+    return control
+
+
+def _style_form(form, f):
+    form.BackColor = f["Color"].FromArgb(9, 14, 28)
+    form.ForeColor = f["Color"].FromArgb(239, 244, 255)
+    form.Font = f["Font"]("Segoe UI", 9.0)
+    style_surface(form, "chrome")
+
+
+def _style_button(button, f, primary=False):
+    button.Height = max(int(button.Height or 23), 28)
+    button.FlatStyle = f["FlatStyle"].Flat
+    button.FlatAppearance.BorderSize = 0
+    button.BackColor = f["Color"].FromArgb(48, 111, 191) if primary else f["Color"].FromArgb(250, 251, 253)
+    button.ForeColor = f["Color"].FromArgb(29, 42, 70) if primary else f["Color"].FromArgb(239, 244, 255)
+    button.FlatAppearance.MouseOverBackColor = f["Color"].FromArgb(215, 225, 239)
+    return _round(button, f)
 
 
 def _text(value: Any) -> str:
@@ -45,74 +93,147 @@ def _button(forms, text, callback, width=82):
     button.Text = text
     button.Width = width
     button.Click += lambda *_: callback()
-    return button
+    return _style_button(button, forms)
 
 
-def build_start_page(store, open_address, restore_session):
+def build_start_page(store, open_address, restore_session, focus_address=None):
     """Build the browser's local start panel without opening any website."""
     f = _forms()
     panel = f["Panel"]()
+    panel.BackColor = f["Color"].FromArgb(9, 14, 28)
+    panel.Padding = f["Padding"](16)
+    style_surface(panel, "start")
 
-    bookmarks_label = f["Label"]()
-    bookmarks_label.Text = "Bookmarks"
-    bookmarks_label.Dock = f["DockStyle"].Top
-    bookmarks_label.Height = 22
-    bookmarks = f["ListBox"]()
-    bookmarks.Dock = f["DockStyle"].Top
-    bookmarks.Height = 115
+    card = f["Panel"]()
+    card.Dock = f["DockStyle"].Top
+    card.Height = 300
+    card.BackColor = f["Color"].FromArgb(29, 42, 70)
+    card.Padding = f["Padding"](12)
+    style_surface(card, "card")
 
-    recent_label = f["Label"]()
-    recent_label.Text = "Recent pages"
-    recent_label.Dock = f["DockStyle"].Top
-    recent_label.Height = 22
-    recent = f["ListBox"]()
-    recent.Dock = f["DockStyle"].Fill
+    header = f["Panel"]()
+    header.Dock = f["DockStyle"].Top
+    header.Height = 34
+    header.BackColor = f["Color"].FromArgb(24, 38, 78)
+    heading = f["Label"]()
+    heading.Text = "New tab"
+    heading.Font = f["Font"]("Segoe UI Semibold", 11.0)
+    heading.ForeColor = f["Color"].FromArgb(151, 181, 255)
+    heading.Dock = f["DockStyle"].Fill
+    heading.Padding = f["Padding"](8, 6, 0, 0)
+    header.Controls.Add(heading)
+    if focus_address is not None:
+        browse = _button(f, "Enter a website", focus_address, 138)
+        style_button(browse, "primary")
+        browse.Dock = f["DockStyle"].Right
+        header.Controls.Add(browse)
+
+    columns = f["FlowLayoutPanel"]()
+    columns.Dock = f["DockStyle"].Fill
+    columns.WrapContents = False
+    columns.AutoScroll = False
+    columns.Padding = f["Padding"](0, 8, 0, 4)
+
+    def section(title, empty_text):
+        box = f["Panel"]()
+        box.Width = 318
+        box.Height = 174
+        box.Margin = f["Padding"](0, 0, 8, 0)
+        box.Padding = f["Padding"](9)
+        box.BackColor = f["Color"].FromArgb(16, 27, 50)
+        box.BorderStyle = f["BorderStyle"].FixedSingle
+        label = f["Label"]()
+        label.Text = title
+        label.Dock = f["DockStyle"].Top
+        label.Height = 24
+        label.Font = f["Font"]("Segoe UI Semibold", 9.0)
+        label.ForeColor = f["Color"].FromArgb(208, 220, 245)
+        listing = f["ListBox"]()
+        listing.AccessibleName = title
+        listing.Dock = f["DockStyle"].Fill
+        listing.BackColor = f["Color"].FromArgb(29, 42, 70)
+        listing.BorderStyle = f["BorderStyle"].FixedSingle
+        listing.IntegralHeight = False
+        listing.ItemHeight = 30
+        style_list(listing)
+        empty = f["Label"]()
+        empty.Text = empty_text
+        empty.Dock = f["DockStyle"].Fill
+        empty.ForeColor = f["Color"].FromArgb(168, 184, 211)
+        empty.TextAlign = f["ContentAlignment"].MiddleCenter
+        box.Controls.Add(listing)
+        box.Controls.Add(empty)
+        box.Controls.Add(label)
+        return box, listing, empty
+
+    bookmarks_box, bookmarks, bookmarks_empty = section("Bookmarks", "No bookmarks yet")
+    recent_box, recent, recent_empty = section("Recent pages", "No recent pages yet")
+    columns.Controls.Add(bookmarks_box)
+    columns.Controls.Add(recent_box)
 
     controls = f["FlowLayoutPanel"]()
     controls.Dock = f["DockStyle"].Bottom
-    controls.Height = 34
-    restore = _button(f, "Restore previous tabs", restore_session, 145)
+    controls.Height = 40
+    controls.WrapContents = False
+    restore = _button(f, "Restore previous tabs", restore_session, 150)
+    style_button(restore, "primary")
     auto_restore = f["CheckBox"]()
     auto_restore.Text = "Restore tabs automatically"
+    auto_restore.AutoSize = True
     auto_restore.Checked = bool(store.setting("restore_tabs", False))
-    auto_restore.CheckedChanged += lambda *_: store.set_setting(
-        "restore_tabs", bool(auto_restore.Checked)
-    )
+    auto_restore.CheckedChanged += lambda *_: store.set_setting("restore_tabs", bool(auto_restore.Checked))
+    auto_restore.BackColor = f["Color"].FromArgb(29, 42, 70)
+    auto_restore.ForeColor = f["Color"].FromArgb(239, 244, 255)
     controls.Controls.Add(restore)
     controls.Controls.Add(auto_restore)
-    state = {"bookmarks": [], "recent": []}
 
+    def resize_start(*_):
+        available = max(250, panel.ClientSize.Height - panel.Padding.Vertical)
+        card.Height = max(250, min(320, available))
+        column_height = max(120, card.ClientSize.Height - header.Height - controls.Height - card.Padding.Vertical)
+        columns.Height = column_height
+        section_height = max(112, column_height - columns.Padding.Vertical)
+        bookmarks_box.Height = section_height
+        recent_box.Height = section_height
+        width = max(120, (columns.ClientSize.Width - columns.Padding.Horizontal - 8) // 2)
+        bookmarks_box.Width = width
+        recent_box.Width = width
+    panel.Resize += resize_start
+    columns.Resize += resize_start
+    state = {"bookmarks": [], "recent": []}
     def fill():
         state["bookmarks"] = list(store.bookmarks() or [])
         bookmarks.Items.Clear()
         for record in state["bookmarks"]:
-            text = _text(record.get("title") or record.get("url", ""))
-            bookmarks.Items.Add(text)
+            bookmarks.Items.Add(_text(record.get("title") or record.get("url", "")))
+        bookmarks_empty.Visible = not state["bookmarks"]
         state["recent"] = list(store.history() or [])[:12]
         recent.Items.Clear()
         for record in state["recent"]:
-            text = _text(record.get("title") or record.get("url", ""))
-            recent.Items.Add(text)
+            recent.Items.Add(_text(record.get("title") or record.get("url", "")))
+        recent_empty.Visible = not state["recent"]
 
     def open_bookmark(*_):
-        if bookmarks.SelectedIndex >= 0:
+        if bookmarks.SelectedIndex >= 0 and bookmarks.SelectedIndex < len(state["bookmarks"]):
             url = state["bookmarks"][bookmarks.SelectedIndex].get("url")
-            if url:
-                open_address(_text(url))
+            if url: open_address(_text(url))
 
     def open_recent(*_):
-        if recent.SelectedIndex >= 0:
+        if recent.SelectedIndex >= 0 and recent.SelectedIndex < len(state["recent"]):
             url = state["recent"][recent.SelectedIndex].get("url")
-            if url:
-                open_address(_text(url))
+            if url: open_address(_text(url))
 
     bookmarks.DoubleClick += open_bookmark
     recent.DoubleClick += open_recent
-    panel.Controls.Add(recent)
-    panel.Controls.Add(recent_label)
-    panel.Controls.Add(bookmarks)
-    panel.Controls.Add(bookmarks_label)
-    panel.Controls.Add(controls)
+    bookmarks.KeyDown += lambda _, event: open_bookmark() if str(event.KeyCode) == "Enter" else None
+    recent.KeyDown += lambda _, event: open_recent() if str(event.KeyCode) == "Enter" else None
+    card.Controls.Add(columns)
+    card.Controls.Add(controls)
+    card.Controls.Add(header)
+    columns.SendToBack()
+    controls.BringToFront()
+    header.BringToFront()
+    panel.Controls.Add(card)
     fill()
     return panel
 
@@ -121,6 +242,7 @@ def show_find(owner, core):
     """Show a modeless WebView2 find bar using the native Find API."""
     f = _forms()
     form = f["Form"]()
+    _style_form(form, f)
     form.Text = "Find in page"
     form.Size = f["Size"](410, 105)
     form.MinimumSize = f["Size"](330, 105)
@@ -194,6 +316,7 @@ def show_bookmarks(owner, store, open_tab, validate_url, current_url="", current
     """Show the bookmark manager and return its form after it is closed."""
     f = _forms()
     form = f["Form"]()
+    _style_form(form, f)
     form.Text = "Bookmarks"
     form.Size = f["Size"](700, 460)
     form.MinimumSize = f["Size"](430, 300)
@@ -306,6 +429,7 @@ def show_history(owner, store, open_tab):
     """Show searchable, grouped browser history."""
     f = _forms()
     form = f["Form"]()
+    _style_form(form, f)
     form.Text = "Browsing history"
     form.Size = f["Size"](760, 500)
     form.MinimumSize = f["Size"](450, 320)
