@@ -64,8 +64,15 @@ def load_webview():
     from webview.util import interop_dll_path
     import platform
 
-    loader = interop_dll_path('x64' if platform.architecture()[0] == '64bit' else 'x86')
-    os.environ['PATH'] = str(loader) + os.pathsep + os.environ.get('PATH', '')
+    # Recent pywebview SDKs put the loader in the managed assembly's runtimes
+    # directory, not a top-level x64/x86 directory. Find the architecture path
+    # relative to the actual Core DLL (which the utility accepts as a file).
+    core_dll = Path(interop_dll_path('Microsoft.Web.WebView2.Core.dll'))
+    arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else ('x64' if sys.maxsize > 2**32 else 'x86')
+    for directory in (core_dll.parent / 'runtimes' / ('win-' + arch) / 'native', core_dll.parent / arch, core_dll.parent):
+        if (directory / 'WebView2Loader.dll').is_file():
+            os.environ['PATH'] = str(directory) + os.pathsep + os.environ.get('PATH', '')
+            break
     for name in ('System.Windows.Forms', 'System.Drawing'):
         clr.AddReference(name)
     for name in ('Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll'):
