@@ -1,4 +1,4 @@
-"""Desktop-only import queue for user-authorized, already downloaded videos.
+﻿"""Desktop-only import queue for user-authorized, already downloaded videos.
 
 No external site crawling, link resolution, or browser control. All network
 uploads are performed by the Explorer's existing authenticated upload runner.
@@ -185,7 +185,12 @@ class ManagedInbox:
                 id TEXT PRIMARY KEY, owner INTEGER NOT NULL, vault INTEGER NOT NULL,
                 path TEXT UNIQUE NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL,
                 size INTEGER, mtime_ns INTEGER, modified_at REAL, state TEXT NOT NULL,
-                received INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0)''')
+                received INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, speed REAL NOT NULL DEFAULT 0, eta REAL NOT NULL DEFAULT 0)''')
+            try:
+                conn.execute("ALTER TABLE downloads ADD COLUMN speed REAL NOT NULL DEFAULT 0")
+                conn.execute("ALTER TABLE downloads ADD COLUMN eta REAL NOT NULL DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
             conn.execute("UPDATE downloads SET state='needs_review' WHERE owner=? AND vault=? AND state='downloading'",
                          self.scope)
             conn.commit()
@@ -249,7 +254,7 @@ class ManagedInbox:
             conn.commit()
         return record
 
-    def record_download(self, path, *, state, received=0, total=0, name=None):
+    def record_download(self, path, *, state, received=0, total=0, name=None, speed=0, eta=0):
         """Record lifecycle updates without making a partial file importable."""
         path = self._safe_path(path)
         with closing(sqlite3.connect(self.manifest, timeout=15)) as conn:
@@ -257,16 +262,16 @@ class ManagedInbox:
             row = conn.execute('SELECT id FROM downloads WHERE path=?', (str(path),)).fetchone()
             if row is None:
                 conn.execute('''INSERT INTO downloads
-                    (id,owner,vault,path,source,name,state,received,total)
-                    VALUES(?,?,?,?,?,?,?,?,?)''',
+                    (id,owner,vault,path,source,name,state,received,total,speed,eta)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
                     (uuid.uuid4().hex, self.scope[0], self.scope[1], str(path), str(path),
                      str(name or path.name)[:180], str(state), max(0, int(received or 0)),
-                     max(0, int(total or 0))))
+                     max(0, int(total or 0)), float(speed or 0), float(eta or 0)))
             else:
-                conn.execute('''UPDATE downloads SET owner=?,vault=?,state=?,received=?,total=?,
+                conn.execute('''UPDATE downloads SET owner=?,vault=?,state=?,received=?,total=?,speed=?,eta=?,
                                 name=COALESCE(NULLIF(?,''),name) WHERE path=?''',
                              (self.scope[0], self.scope[1], str(state), max(0, int(received or 0)),
-                              max(0, int(total or 0)), str(name or ''), str(path)))
+                              max(0, int(total or 0)), float(speed or 0), float(eta or 0), str(name or ''), str(path)))
             conn.commit()
         record = next((r for r in self._read() if r.get('path') == str(path)), None)
         return record

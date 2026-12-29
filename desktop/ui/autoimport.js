@@ -29,6 +29,33 @@
     }
   });
 
+  function destinationFolderInput(label, current) {
+    const folders = (S.nav && Array.isArray(S.nav.folders) ? S.nav.folders : [])
+      .map(item => String(item.folder || "").trim()).filter(Boolean);
+    const picker = h("select", { class: "select", "aria-label": "Choose an existing destination folder" },
+      h("option", { value: "", text: "Choose an existing folder…" }),
+      ...folders.map(folder => h("option", { value: folder, text: folder })));
+    const input = inputEl({ type: "text", value: current || "", maxlength: 180,
+      placeholder: "New or existing folder path", spellcheck: "false",
+      "aria-label": "Destination folder path" });
+    function syncPicker() {
+      const path = input.value.trim();
+      picker.value = folders.includes(path) ? path : "";
+    }
+    syncPicker();
+    input.addEventListener("input", syncPicker);
+    picker.addEventListener("change", () => {
+      if (picker.value) {
+        input.value = picker.value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    const node = h("div", { class: "auto-import-destination" },
+      field(`${label} (existing folders)`, picker),
+      field(`${label} (new or exact path)`, input));
+    return { input, picker, node };
+  }
+
   function showImporter(initial) {
     const intendedVault = String(initial.vault);
     const intendedOwner = String(initial.owner);
@@ -38,8 +65,7 @@
       h("option", { value: "24", text: "Last 24 hours" }),
       h("option", { value: "48", text: "Last 48 hours" }),
       h("option", { value: "168", text: "Last 7 days" }));
-    const destination = libraryFolderInput("Destination folder", S.folder || "Videos/Imports", "auto-import-folders");
-    destination.input.maxLength = 180;
+    const destination = destinationFolderInput("Destination folder", S.folder || "Videos/Imports");
     const notice = h("p", { class: "modal-note", text: "Open a website in Explorer’s separate browser window. You control navigation and any downloads. Completed approved downloads appear here automatically. Local folder scanning remains available; originals are kept." });
     const downloadStatus = h("p", { class: "auto-import-meta", role: "status" });
     const results = h("div", { class: "auto-import-list", "aria-label": "Scan results" });
@@ -80,10 +106,16 @@
     const startBtn = btn("Upload selected", "btn primary", start);
     const resumeBtn = btn("Resume paused", "btn", () => queueAction("resume"));
     const cancelBtn = btn("Cancel remaining", "btn", () => queueAction("cancel-pending"));
+    const destinationScope = h("span", { class: "auto-import-meta", role: "status" });
+    const refreshDestinationScope = () => {
+      const folder = destination.input.value.trim() || "(choose or enter a folder)";
+      destinationScope.textContent = `Destination: ${initial.vault_title} / ${folder}`;
+    };
+    destination.input.addEventListener("input", refreshDestinationScope);
     const panel = h("div", { class: "auto-import-panel" },
       notice, downloadStatus,
       h("div", { class: "auto-import-actions" }, browserBtn),
-      h("div", { class: "auto-import-scope" }, h("strong", { text: initial.vault_title }), h("span", { class: "auto-import-meta", text: "Active destination vault" })),
+      h("div", { class: "auto-import-scope" }, h("strong", { text: initial.vault_title }), destinationScope),
       field("Local inbox folder (paste the full path)", local),
       h("div", { class: "auto-import-actions" }, hours, scanBtn, browserInboxBtn),
       h("div", { class: "auto-import-actions" }, selectAll, clear, summary),
@@ -114,6 +146,7 @@
       for (const control of rowChecks.values()) control.disabled = busy || scopeChanged;
       authorized.disabled = busy || scopeChanged;
       destination.input.disabled = busy || scopeChanged;
+      destination.picker.disabled = busy || scopeChanged;
     }
 
     function renderResults(items, thumbnails) {
@@ -301,6 +334,7 @@
     destination.input.addEventListener("input", updateControls);
     openModal({ title: "Auto Downloader", subtitle: "Website browser and local video import", wide: true, content: panel,
       actions: [{ label: "Close", onClick: closeModal }] });
+    refreshDestinationScope();
     renderResults(candidates, false);
     renderQueue(initial);
     monitor = setInterval(refresh, 1800);

@@ -67,11 +67,11 @@ class RouteTests(unittest.TestCase):
         for context in reversed(self.patches): context.stop()
         self.temp.cleanup()
 
-    def request_body(self):
+    def request_body(self, folder='Videos/Imports'):
         response = self.client.post('/api/auto-import/scan', json={'folder': str(self.inbox), 'hours': 24})
         self.assertEqual(response.status_code, 200, response.text)
         scan = response.json()
-        return {'owner': '11', 'vault': '22', 'folder': 'Videos/Imports', 'authorized': True,
+        return {'owner': '11', 'vault': '22', 'folder': folder, 'authorized': True,
                 'scan_id': scan['scan_id'], 'items': [{'id': scan['items'][0]['id'], 'title': 'Fixture'}]}
 
     def test_scan_to_catalog_with_fake_transport(self):
@@ -87,6 +87,21 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(payload['jobs'][0]['state'], 'done', payload)
         self.assertTrue(self.video.is_file())
         self.assertIsNotNone(self.app.state.catalog.by_message(22, 1))
+
+    def test_exact_selected_nested_folder_reaches_catalog(self):
+        nested = 'Courses/2026/January'
+        start = self.client.post('/api/auto-import/start', json=self.request_body(nested))
+        self.assertEqual(start.status_code, 200, start.text)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            payload = self.client.get('/api/auto-import/status').json()
+            if not payload['running']:
+                break
+            time.sleep(.02)
+        self.assertEqual(payload['jobs'][0]['folder'], nested, payload)
+        item = self.app.state.catalog.by_message(22, 1)
+        self.assertIsNotNone(item)
+        self.assertEqual(item['folder'], nested)
 
     def test_permission_missing_does_not_register_transfer(self):
         body = self.request_body()
