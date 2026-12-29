@@ -4405,6 +4405,21 @@ body {
 .explorer-pane-title h3 { margin: 0; font-size: 13px; }
 .explorer-pane-title .explorer-pane-count, .explorer-pane-size { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .explorer-pane-path .select { flex: 1; min-width: 0; }
+.explorer-pane-breadcrumb { display: flex; align-items: center; gap: 4px; min-width: 0; overflow-x: auto; }
+.explorer-pane-crumb { border: 0; background: transparent; color: var(--accent); font: inherit; padding: 3px 4px; white-space: nowrap; }
+.explorer-pane-crumb[aria-current="page"] { color: var(--text); font-weight: 700; }
+.explorer-pane-crumb-separator { color: var(--muted); }
+.explorer-pane-rows { display: block; padding: 10px; }
+.explorer-folder-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 8px; align-content: start; }
+.explorer-file-list { display: grid; gap: 0; min-width: 0; }
+.explorer-folder-tile { display: grid; grid-template-rows: 38px auto auto; gap: 4px; min-height: 94px; padding: 10px 8px; border: 1px solid var(--card-line); border-radius: 10px; background: var(--glass-fill-soft); color: var(--text); text-align: left; cursor: pointer; }
+.explorer-folder-tile:hover, .explorer-folder-tile:focus-visible { border-color: var(--accent); background: var(--panel); outline: none; }
+.explorer-folder-tile-icon { display: flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 9px; background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+.explorer-folder-tile-icon svg { width: 22px; height: 22px; }
+.explorer-folder-tile-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.explorer-folder-tile-count { color: var(--muted); font-size: 11px; }
+.explorer-pane-transfer-hint { flex: 1 1 180px; min-width: 0; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.explorer-pane-transfer-hint.is-error { color: var(--warning, #d99b22); }
 .explorer-pane-header input[type="search"] { width: 100%; min-width: 0; border-radius: 9px; padding: 7px 10px; color: var(--text); background: var(--panel); border: 1px solid var(--card-line); font: inherit; }
 .explorer-pane-rows { min-height: 0; overflow: auto; }
 .explorer-pane-row { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; min-width: 0;
