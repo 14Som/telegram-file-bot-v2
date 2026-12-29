@@ -172,20 +172,27 @@ def style_surface(panel, variant="card"):
 
     if not state.get("painted"):
         def paint(_, event):
+            clip = event.ClipRectangle
+            client = panel.ClientRectangle
+            if (
+                clip.Width <= 0 or clip.Height <= 0
+                or client.Width <= 0 or client.Height <= 0
+            ):
+                return
             if state["system"]:
                 event.Graphics.FillRectangle(
-                    f["SystemBrushes"].Control, event.ClipRectangle
+                    f["SystemBrushes"].Control, clip
                 )
                 return
             amount = 0.86 + 0.14 * state.get("highlight", 1.0)
             first = _lerp((255, 255, 255), _PALETTE[state["start"]], amount)
             second = _lerp((255, 255, 255), _PALETTE[state["end"]], amount)
             brush = f["LinearGradientBrush"](
-                event.ClipRectangle, _color(f, first), _color(f, second),
+                client, _color(f, first), _color(f, second),
                 f["LinearGradientMode"].Vertical
             )
             try:
-                event.Graphics.FillRectangle(brush, event.ClipRectangle)
+                event.Graphics.FillRectangle(brush, clip)
             finally:
                 brush.Dispose()
 
