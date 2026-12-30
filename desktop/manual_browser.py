@@ -1,4 +1,4 @@
-"""Manual website window, isolated from Explorer's local app and vault.
+﻿"""Manual website window, isolated from Explorer's local app and vault.
 
 No site automation, media extraction, injected JS, or Telegram session.
 The browser uses its own WebView2 profile. Website addresses stay in the browser.
@@ -38,10 +38,14 @@ class BrowserTabManager:
         if tab is None:
             return None
         was_active = tab['id'] == self.active
+        index = self.tabs.index(tab)
+        neighbor = None
+        if was_active and len(self.tabs) > 1:
+            neighbor = self.tabs[index + 1] if index + 1 < len(self.tabs) else self.tabs[index - 1]
         self.tabs.remove(tab)
         self.closed.append(tab)
         if was_active:
-            self.active = self.tabs[-1]['id'] if self.tabs else None
+            self.active = neighbor['id'] if neighbor is not None else None
         return tab
 
     def reopen(self):
@@ -144,7 +148,7 @@ def browser_window(managed_inbox=None, managed_scope=None):
                                        Button, FlowLayoutPanel, ComboBox, AutoCompleteMode,
                                        AutoCompleteSource, AutoCompleteStringCollection,
                                        Clipboard, ContextMenuStrip, ToolStripMenuItem, ToolStripSeparator, ToolTip,
-                                       FlatStyle, Label, BorderStyle, Padding)
+                                       FlatStyle, Label, BorderStyle, Padding, Cursors)
     from System.Drawing.Drawing2D import GraphicsPath
     from Microsoft.Web.WebView2.Core import (CoreWebView2WebResourceContext,
                                              CoreWebView2WebResourceRequestSourceKinds,
@@ -224,7 +228,7 @@ def browser_window(managed_inbox=None, managed_scope=None):
     round_control(address_frame, 10)
     tab_strip = FlowLayoutPanel()
     tab_strip.Dock = DockStyle.Top
-    tab_strip.Height = 48
+    tab_strip.Height = 54
     tab_strip.TabIndex = 0
     tab_strip.WrapContents = False
     tab_strip.AutoScroll = True
@@ -234,6 +238,8 @@ def browser_window(managed_inbox=None, managed_scope=None):
     first_tab = None
     tab_views = {}
     tab_buttons = {}
+    tab_cards = {}
+    tab_closes = {}
     tool_buttons = []
     address = TextBox()
     address.AccessibleName = 'Website address'
@@ -526,33 +532,66 @@ def browser_window(managed_inbox=None, managed_scope=None):
 
     def render_tabs():
         current_ids = {tab['id'] for tab in tab_manager.tabs}
-        for tab_id in list(tab_buttons):
+        for tab_id in list(tab_cards):
             if tab_id not in current_ids:
-                tab_buttons.pop(tab_id).Dispose()
+                tab_cards.pop(tab_id).Dispose()
+                tab_buttons.pop(tab_id, None)
+                tab_closes.pop(tab_id, None)
         for tab in tab_manager.tabs:
             tab_id = tab['id']
-            button = tab_buttons.get(tab_id)
-            if button is None:
+            card = tab_cards.get(tab_id)
+            if card is None:
+                card = Panel()
+                card.Width = 174
+                card.Height = 34
+                card.Margin = Padding(2, 2, 2, 2)
+                card.BackColor = Color.FromArgb(18, 30, 52)
+                round_control(card, 8)
                 button = Button()
-                button.Width = 142
+                button.Width = 146
                 button.Height = 30
+                button.Dock = DockStyle.Left
                 button.FlatStyle = FlatStyle.Flat
                 button.FlatAppearance.BorderSize = 0
                 button.FlatAppearance.MouseOverBackColor = Color.FromArgb(48, 65, 112)
                 button.BackColor = Color.FromArgb(20, 31, 56)
                 button.ForeColor = Color.FromArgb(239, 244, 255)
+                button.Cursor = Cursors.Hand
                 round_control(button, 8)
                 style_button(button, "tab")
                 button.Click += lambda _, __, key=tab_id: select_tab(key)
+                close = Button()
+                close.Text = '×'
+                close.Width = 28
+                close.Height = 30
+                close.Dock = DockStyle.Right
+                close.FlatStyle = FlatStyle.Flat
+                close.FlatAppearance.BorderSize = 0
+                close.BackColor = Color.FromArgb(18, 30, 52)
+                close.ForeColor = Color.FromArgb(190, 204, 230)
+                close.Cursor = Cursors.Hand
+                close.AccessibleName = 'Close tab: New tab'
+                close.FlatAppearance.MouseOverBackColor = Color.FromArgb(48, 65, 112)
+                close.FlatAppearance.MouseDownBackColor = Color.FromArgb(73, 103, 255)
+                close.Click += lambda _, __, key=tab_id: close_tab(key)
+                card.Controls.Add(close)
+                card.Controls.Add(button)
+                tab_strip.Controls.Add(card)
+                tab_cards[tab_id] = card
                 tab_buttons[tab_id] = button
-                tab_strip.Controls.Add(button)
+                tab_closes[tab_id] = close
+            button = tab_buttons[tab_id]
             prefix = '* ' if tab['loading'] else '• ' if tab_id == tab_manager.active else ''
-            button.Text = prefix + (tab['title'] or 'New tab')[:25]
+            button.Text = prefix + (tab['title'] or 'New tab')[:22]
             button.ForeColor = Color.FromArgb(245, 248, 255) if tab_id == tab_manager.active else Color.FromArgb(239, 244, 255)
             set_button_state(button, selected=tab_id == tab_manager.active, activity=bool(tab['loading']))
             button.Font = Font("Segoe UI Semibold", 9.0 if tab_id == tab_manager.active else 8.5)
-            button.ForeColor = Color.FromArgb(245, 248, 255)
-            tab_tip.SetToolTip(button, tab['title'] or 'New tab')
+            close = tab_closes[tab_id]
+            close.AccessibleName = f"Close tab: {tab['title'] or 'New tab'}"
+            close.BackColor = Color.FromArgb(36, 73, 125) if tab_id == tab_manager.active else Color.FromArgb(18, 30, 52)
+            tab_tip.SetToolTip(button, f"Switch to {tab['title'] or 'New tab'}")
+            tab_tip.SetToolTip(close, f"Close tab: {tab['title'] or 'New tab'}")
+        tab_strip.Controls.SetChildIndex(plus, tab_strip.Controls.Count - 1)
 
     def select_tab(tab_id):
         tab = tab_manager.select(tab_id)
@@ -571,6 +610,8 @@ def browser_window(managed_inbox=None, managed_scope=None):
         reload.Text = 'Stop' if tab['loading'] else 'Reload'
         update_start_page()
         render_tabs()
+        if tab_id in tab_cards:
+            tab_strip.ScrollControlIntoView(tab_cards[tab_id])
 
     def new_tab(url=None):
         initial_url = url if url and public_web_url(url) else 'about:blank'
@@ -767,10 +808,14 @@ def browser_window(managed_inbox=None, managed_scope=None):
         if len(tab_manager.tabs) == 1:
             form.Close()
             return
+        was_active = tab_id == tab_manager.active
         closed = tab_manager.close(tab_id)
         if closed is None:
             return
-        select_tab(tab_manager.active)
+        if was_active and tab_manager.active:
+            select_tab(tab_manager.active)
+        else:
+            render_tabs()
         release_view(tab_id)
 
     def reopen_tab():
@@ -948,6 +993,7 @@ def browser_window(managed_inbox=None, managed_scope=None):
         core.PermissionRequested += deny_permission
         core.SourceChanged += changed
         core.HistoryChanged += changed
+        core.DocumentTitleChanged += changed
         def navigation_completed(_, event):
             navigation_active[0] = False
             update_progress_track(1.0, bool(download_operations))
