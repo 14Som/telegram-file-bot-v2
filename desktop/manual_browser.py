@@ -6,6 +6,7 @@ The browser uses its own WebView2 profile. Website addresses stay in the browser
 from __future__ import annotations
 
 import os
+import base64
 from pathlib import Path
 import re
 import subprocess
@@ -151,7 +152,7 @@ def browser_window(managed_inbox=None, managed_scope=None):
     from Microsoft.Web.WebView2.WinForms import WebView2, CoreWebView2CreationProperties
     from desktop import appconfig
     from desktop.browser_store import BrowserStore
-    from desktop import browser_panels, browser_extensions
+    from desktop import browser_panels, browser_extensions, browser_home
     from desktop.browser_motion import style_button, set_button_state, style_surface, reveal, set_motion_enabled
 
     form = Form()
@@ -187,6 +188,16 @@ def browser_window(managed_inbox=None, managed_scope=None):
     toolbar.Height = 140
     toolbar.TabIndex = 0
     toolbar.BackColor = Color.FromArgb(15, 24, 45)
+    progress_track = Panel()
+    progress_track.Dock = DockStyle.Top
+    progress_track.Height = 3
+    progress_track.BackColor = Color.FromArgb(25, 39, 68)
+    progress_fill = Panel()
+    progress_fill.Dock = DockStyle.Left
+    progress_fill.Width = 0
+    progress_fill.BackColor = Color.FromArgb(73, 103, 255)
+    progress_track.Controls.Add(progress_fill)
+    progress_track.Visible = False
     tools = FlowLayoutPanel()
     tools.Dock = DockStyle.Top
     tools.Height = 52
@@ -206,6 +217,11 @@ def browser_window(managed_inbox=None, managed_scope=None):
     navigation_buttons.TabIndex = 0
     navigation_buttons.WrapContents = False
     navigation_buttons.Padding = Padding(6, 3, 0, 0)
+    address_frame = Panel()
+    address_frame.Dock = DockStyle.Fill
+    address_frame.BackColor = Color.FromArgb(31, 48, 79)
+    address_frame.Padding = Padding(8, 4, 8, 4)
+    round_control(address_frame, 10)
     tab_strip = FlowLayoutPanel()
     tab_strip.Dock = DockStyle.Top
     tab_strip.Height = 48
@@ -263,6 +279,10 @@ def browser_window(managed_inbox=None, managed_scope=None):
     tab_downloads = {}
     view_controls = [browser]
     active_view = [browser]
+    home_view = [None]
+    home_ready = [False]
+    home_failed = [False]
+    home_nav_seen = [False]
     first_tab = tab_manager.new()
     tab_views[first_tab["id"]] = browser
     first_tab_id = first_tab["id"]
@@ -285,6 +305,12 @@ def browser_window(managed_inbox=None, managed_scope=None):
         managed_inbox_obj = ManagedInbox(managed_inbox, managed_scope)
     download_operations = {}
     manually_paused = set()
+    navigation_active = [False]
+    def update_progress_track(ratio=None, visible=None):
+        if ratio is not None:
+            progress_fill.Width = max(0, min(progress_track.Width, int(progress_track.Width * max(0.0, min(1.0, ratio)))))
+        if visible is not None:
+            progress_track.Visible = bool(visible)
     search_provider.SelectedIndex = {'duckduckgo': 1, 'bing': 2}.get(store.setting('search_provider', ''), 0)
     environment = CoreWebView2Environment.CreateAsync(None, str(profile), options).Result
     browser.CreationProperties = props
@@ -415,6 +441,12 @@ def browser_window(managed_inbox=None, managed_scope=None):
         )
         downloads.Text = f'Downloads ({count})' if count else 'Downloads'
         set_button_state(downloads, activity=bool(count))
+        ratios = []
+        for operation in download_operations.values():
+            total = int(operation.TotalBytesToReceive or 0)
+            if total:
+                ratios.append(float(operation.BytesReceived or 0) / total)
+        update_progress_track(max(ratios) if ratios else 0.0, bool(count or navigation_active[0]))
 
     downloads.Width = 105
     popup_indicator.Width = 90
@@ -431,6 +463,16 @@ def browser_window(managed_inbox=None, managed_scope=None):
             address.Focus(); address.SelectAll(); event.SuppressKeyPress = True
         elif event.Control and event.Shift and event.KeyCode == Keys.T:
             reopen_tab(); event.SuppressKeyPress = True
+        elif event.Control and event.KeyCode in (Keys.Tab, Keys.PageDown):
+            if tab_manager.tabs:
+                current = next((index for index, tab in enumerate(tab_manager.tabs) if tab['id'] == tab_manager.active), 0)
+                select_tab(tab_manager.tabs[(current + 1) % len(tab_manager.tabs)]['id'])
+            event.SuppressKeyPress = True
+        elif event.Control and event.KeyCode == Keys.PageUp:
+            if tab_manager.tabs:
+                current = next((index for index, tab in enumerate(tab_manager.tabs) if tab['id'] == tab_manager.active), 0)
+                select_tab(tab_manager.tabs[(current - 1) % len(tab_manager.tabs)]['id'])
+            event.SuppressKeyPress = True
         elif event.Control and event.KeyCode == Keys.T:
             new_tab(); event.SuppressKeyPress = True
         elif event.Control and event.KeyCode == Keys.W:
@@ -508,6 +550,8 @@ def browser_window(managed_inbox=None, managed_scope=None):
             button.Text = prefix + (tab['title'] or 'New tab')[:25]
             button.ForeColor = Color.FromArgb(245, 248, 255) if tab_id == tab_manager.active else Color.FromArgb(239, 244, 255)
             set_button_state(button, selected=tab_id == tab_manager.active, activity=bool(tab['loading']))
+            button.Font = Font("Segoe UI Semibold", 9.0 if tab_id == tab_manager.active else 8.5)
+            button.ForeColor = Color.FromArgb(245, 248, 255)
             tab_tip.SetToolTip(button, tab['title'] or 'New tab')
 
     def select_tab(tab_id):
@@ -563,20 +607,121 @@ def browser_window(managed_inbox=None, managed_scope=None):
         except ValueError:
             return
 
+    def ensure_home():
+        if home_view[0] is not None:
+            return True
+        if home_failed[0] or os.environ.get('TFE_NATIVE_HOME_TEST') == '1':
+            return False
+        try:
+            markup = browser_home.load_asset()
+            expected_document = 'data:text/html;charset=utf-8;base64,' + base64.b64encode(markup.encode('utf-8')).decode('ascii')
+            home = WebView2()
+            home.Dock = DockStyle.Fill
+            home.CreationProperties = CoreWebView2CreationProperties()
+            home_profile = appconfig.HOME / 'browser-home-profile'
+            home_profile.mkdir(parents=True, exist_ok=True)
+            home_options = CoreWebView2EnvironmentOptions()
+            home_options.AreBrowserExtensionsEnabled = False
+            home.CreationProperties.UserDataFolder = str(home_profile)
+            home_environment = CoreWebView2Environment.CreateAsync(None, str(home_profile), home_options).Result
+            home_view[0] = home
+            view_panel.Controls.Add(home)
+
+            def home_ready_event(sender, event):
+                if not event.IsSuccess:
+                    home_failed[0] = True
+                    home_view[0] = None
+                    home.Dispose()
+                    form.BeginInvoke(Action(show_start_page))
+                    return
+                core = sender.CoreWebView2
+                core.Settings.IsWebMessageEnabled = True
+                core.Settings.AreHostObjectsAllowed = False
+                core.Settings.AreDevToolsEnabled = False
+                core.Settings.AreDefaultContextMenusEnabled = False
+                def cancel_untrusted(_, args):
+                    uri = str(args.Uri)
+                    if uri == expected_document and not home_nav_seen[0]:
+                        home_nav_seen[0] = True
+                        return
+                    args.Cancel = True
+                core.NavigationStarting += cancel_untrusted
+                core.FrameNavigationStarting += lambda _, args: setattr(args, 'Cancel', True)
+                def deny_resource(_, args):
+                    if str(args.Request.Uri) == expected_document:
+                        return
+                    args.Response = core.Environment.CreateWebResourceResponse(None, 403, 'Blocked', 'Content-Type: text/plain')
+                core.WebResourceRequested += deny_resource
+                core.AddWebResourceRequestedFilter('*', CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All)
+                def cancel_popup(_, args): args.Handled = True
+                core.NewWindowRequested += cancel_popup
+                def cancel_scheme(_, args): args.Cancel = True
+                core.LaunchingExternalUriScheme += cancel_scheme
+                def deny_permission(_, args):
+                    from Microsoft.Web.WebView2.Core import CoreWebView2PermissionState
+                    args.State = CoreWebView2PermissionState.Deny
+                    args.SavesInProfile = False
+                core.PermissionRequested += deny_permission
+                def cancel_download(_, args): args.Cancel = True
+                core.DownloadStarting += cancel_download
+                def message(_, args):
+                    if not home_ready[0] and str(args.Source) != 'about:blank': return
+                    if str(args.Source) != 'about:blank' or str(core.Source) != 'about:blank' or home_view[0] is None: return
+                    parsed = browser_home.parse_message(args.WebMessageAsJson)
+                    if parsed is None: return
+                    action, payload = parsed
+                    value = payload.get('value')
+                    try:
+                        if action == 'ready':
+                            home_ready[0] = True
+                        elif action == 'open':
+                            text = str(value or '').strip()
+                            target = search_url(text, store.setting('search_provider', '')) if payload.get('search') else address_url(text)
+                            open_address(target)
+                        elif action == 'bookmarks': show_bookmarks()
+                        elif action == 'history': show_history()
+                        elif action == 'downloads': show_downloads()
+                        elif action == 'extensions': show_extensions()
+                        elif action == 'restore': restore_session()
+                        elif action == 'autoRestore': store.set_setting('restore_tabs', bool(value))
+                        elif action == 'animations':
+                            set_motion_enabled(bool(value)); store.set_setting('browser_animations', bool(value))
+                        elif action == 'focusAddress': address.Focus(); address.SelectAll()
+                        elif action == 'newTab': new_tab(str(value)) if value and public_web_url(str(value)) else new_tab()
+                        elif action == 'closeTab': close_tab()
+                        if home_ready[0] and str(core.Source) == 'about:blank':
+                            browser_home.post(home, browser_home.safe_state(store, download_rows, len(previous_session)))
+                    except (ValueError, TypeError) as exc:
+                        browser_home.post(home, {'type': 'error', 'message': str(exc)[:160]})
+                core.WebMessageReceived += message
+                core.NavigateToString(markup)
+            home.CoreWebView2InitializationCompleted += home_ready_event
+            home.EnsureCoreWebView2Async(home_environment)
+            return True
+        except Exception:
+            home_failed[0] = True
+            home_view[0] = None
+            return False
+
     def show_start_page():
-        if start_panel[0] is None:
-            start_panel[0] = browser_panels.build_start_page(
-                store, open_address, restore_session,
-                lambda: (address.Focus(), address.SelectAll()),
-            )
-            start_panel[0].Dock = DockStyle.Fill
-            view_panel.Controls.Add(start_panel[0])
         active_view[0].Visible = False
-        start_panel[0].BringToFront()
-        if bool(store.setting('browser_animations', True)):
-            reveal(start_panel[0])
-        else:
+        if not ensure_home():
+            if start_panel[0] is None:
+                focus_address = lambda: (address.Focus(), address.SelectAll())
+                start_actions = {"bookmarks": show_bookmarks, "history": show_history, "downloads": show_downloads, "extensions": show_extensions}
+                start_panel[0] = browser_panels.build_start_page(
+                    store, open_address, restore_session, focus_address,
+                    actions=start_actions, get_downloads=download_rows,
+                )
+                start_panel[0].Dock = DockStyle.Fill
+                view_panel.Controls.Add(start_panel[0])
+            start_panel[0].BringToFront()
             start_panel[0].Visible = True
+        elif home_view[0] is not None:
+            home_view[0].BringToFront()
+            home_view[0].Visible = True
+            if home_ready[0] and home_view[0].CoreWebView2 is not None and str(home_view[0].CoreWebView2.Source) == 'about:blank':
+                browser_home.post(home_view[0], browser_home.safe_state(store, download_rows, len(previous_session)))
 
     def update_start_page():
         tab = tab_manager.current()
@@ -585,8 +730,8 @@ def browser_window(managed_inbox=None, managed_scope=None):
             show_start_page()
         else:
             active_view[0].Visible = True
-            if start_panel[0] is not None:
-                start_panel[0].Visible = False
+            if start_panel[0] is not None: start_panel[0].Visible = False
+            if home_view[0] is not None: home_view[0].Visible = False
 
     def restore_session():
         if not previous_session:
@@ -668,7 +813,8 @@ def browser_window(managed_inbox=None, managed_scope=None):
     for control in (back, forward, reload):
         navigation_buttons.Controls.Add(control)
     search_provider.Dock = DockStyle.Right
-    navigation_bar.Controls.Add(address)
+    address_frame.Controls.Add(address)
+    navigation_bar.Controls.Add(address_frame)
     navigation_bar.Controls.Add(search_provider)
     navigation_bar.Controls.Add(go)
     navigation_bar.Controls.Add(navigation_buttons)
@@ -678,6 +824,7 @@ def browser_window(managed_inbox=None, managed_scope=None):
     toolbar.Controls.Add(tools)
     toolbar.Controls.Add(navigation_bar)
     toolbar.Controls.Add(tab_strip)
+    toolbar.Controls.Add(progress_track)
     render_tabs()
     def save_session_snapshot(*_):
         snapshot = [dict(tab) for tab in tab_manager.tabs if public_web_url(str(tab.get('url', '')))]
@@ -733,9 +880,12 @@ def browser_window(managed_inbox=None, managed_scope=None):
                 args.Cancel = True
 
         def navigation(sender, args):
+            if home_view[0] is not None: home_view[0].Visible = False
             guard_navigation(sender, args)
             if args.Cancel:
                 return
+            navigation_active[0] = True
+            update_progress_track(0.08, True)
             tab = next((item for item in tab_manager.tabs if item['id'] == tab_id), None)
             if tab is not None:
                 tab['loading'] = True
@@ -799,6 +949,8 @@ def browser_window(managed_inbox=None, managed_scope=None):
         core.SourceChanged += changed
         core.HistoryChanged += changed
         def navigation_completed(_, event):
+            navigation_active[0] = False
+            update_progress_track(1.0, bool(download_operations))
             tab = next((item for item in tab_manager.tabs if item['id'] == tab_id), None)
             if tab is not None:
                 tab['loading'] = False
@@ -861,6 +1013,7 @@ def browser_window(managed_inbox=None, managed_scope=None):
                                 managed_inbox_obj.record_download(
                                     target, state='downloading', received=received, total=total,
                                     name=name, speed=speed, eta=eta)
+                            refresh_download_count()
                         def completed(*_):
                             if operation.State == CoreWebView2DownloadState.Completed:
                                 try:

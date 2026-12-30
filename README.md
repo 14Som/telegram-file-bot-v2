@@ -30,7 +30,8 @@ click the chip for the last heartbeat, bot version and the file count it indexes
 - [2.6.52 for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.52) adds tabs, bookmarks, history, download progress, popup controls, and local extensions to the Auto Downloader browser.
 - [2.6.53 for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.53) adds folder tiles to the two-pane explorer and improves Copy and Move selection.
 - [2.6.54 for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.54) refreshes the Auto Downloader browser and removes the storage chooser scrollbar.
-- [2.6.55 latest stable for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.55) fixes a Windows browser paint error while opening or resizing the Auto Downloader browser.
+- [2.6.55 for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.55) fixes a Windows browser paint error while opening or resizing the Auto Downloader browser.
+- [2.6.56 latest stable for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.56) redesigns the Auto Downloader browser workspace and its new-tab interactions.
 
 Use [all releases](https://github.com/14Som/telegram-file-bot-v2/releases) to pick an older build.
 

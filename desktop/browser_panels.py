@@ -10,7 +10,10 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 try:
-    from desktop.browser_motion import style_button, style_surface, style_list
+    from desktop.browser_motion import (
+        style_button, style_surface, style_list, reveal,
+        _animations_enabled as _motion_enabled,
+    )
 except ImportError:
     def style_button(button, variant="secondary"):
         return button
@@ -18,13 +21,20 @@ except ImportError:
         return panel
     def style_list(list_control):
         return list_control
+    def reveal(control):
+        return control
+    def _motion_enabled():
+        return False
+
+
+_START_STATES = {}
 
 
 def _forms():
     import clr
     clr.AddReference("System.Windows.Forms")
     clr.AddReference("System.Drawing")
-    from System.Drawing import Size, Color, Font, Rectangle, Region, ContentAlignment
+    from System.Drawing import Size, Color, Font, Rectangle, Region, ContentAlignment, Pen
     from System.Windows.Forms import (
         Button, CheckBox, ComboBox, DockStyle, FlowLayoutPanel, Form, Label,
         ListBox, ListView, ListViewGroup, ListViewItem, MessageBox, Panel, TextBox,
@@ -96,145 +106,286 @@ def _button(forms, text, callback, width=82):
     return _style_button(button, forms)
 
 
-def build_start_page(store, open_address, restore_session, focus_address=None):
-    """Build the browser's local start panel without opening any website."""
+def build_start_page(
+    store, open_address, restore_session, focus_address=None, *,
+    actions=None, get_downloads=None
+):
+    """Build the local bento-style dashboard without opening any website."""
     f = _forms()
+    actions = actions or {}
     panel = f["Panel"]()
-    panel.BackColor = f["Color"].FromArgb(9, 14, 28)
     panel.Padding = f["Padding"](16)
     style_surface(panel, "start")
+    state = {"bookmarks": [], "recent": [], "cards": [], "timer": None, "animated": False}
+    _START_STATES[id(panel)] = state
 
-    card = f["Panel"]()
-    card.Dock = f["DockStyle"].Top
-    card.Height = 300
-    card.BackColor = f["Color"].FromArgb(29, 42, 70)
-    card.Padding = f["Padding"](12)
-    style_surface(card, "card")
-
-    header = f["Panel"]()
-    header.Dock = f["DockStyle"].Top
-    header.Height = 34
-    header.BackColor = f["Color"].FromArgb(24, 38, 78)
-    heading = f["Label"]()
-    heading.Text = "New tab"
-    heading.Font = f["Font"]("Segoe UI Semibold", 11.0)
-    heading.ForeColor = f["Color"].FromArgb(151, 181, 255)
-    heading.Dock = f["DockStyle"].Fill
-    heading.Padding = f["Padding"](8, 6, 0, 0)
-    header.Controls.Add(heading)
-    if focus_address is not None:
-        browse = _button(f, "Enter a website", focus_address, 138)
-        style_button(browse, "primary")
-        browse.Dock = f["DockStyle"].Right
-        header.Controls.Add(browse)
-
-    columns = f["FlowLayoutPanel"]()
-    columns.Dock = f["DockStyle"].Fill
-    columns.WrapContents = False
-    columns.AutoScroll = False
-    columns.Padding = f["Padding"](0, 8, 0, 4)
-
-    def section(title, empty_text):
+    def card(title, height=None):
         box = f["Panel"]()
-        box.Width = 318
-        box.Height = 174
-        box.Margin = f["Padding"](0, 0, 8, 0)
-        box.Padding = f["Padding"](9)
-        box.BackColor = f["Color"].FromArgb(16, 27, 50)
-        box.BorderStyle = f["BorderStyle"].FixedSingle
+        box.Dock = f["DockStyle"].Fill if height is None else f["DockStyle"].Top
+        if height is not None:
+            box.Height = height
+        box.Padding = f["Padding"](10)
+        style_surface(box, "card")
         label = f["Label"]()
         label.Text = title
         label.Dock = f["DockStyle"].Top
         label.Height = 24
         label.Font = f["Font"]("Segoe UI Semibold", 9.0)
-        label.ForeColor = f["Color"].FromArgb(208, 220, 245)
-        listing = f["ListBox"]()
-        listing.AccessibleName = title
-        listing.Dock = f["DockStyle"].Fill
-        listing.BackColor = f["Color"].FromArgb(29, 42, 70)
-        listing.BorderStyle = f["BorderStyle"].FixedSingle
-        listing.IntegralHeight = False
-        listing.ItemHeight = 30
-        style_list(listing)
-        empty = f["Label"]()
-        empty.Text = empty_text
-        empty.Dock = f["DockStyle"].Fill
-        empty.ForeColor = f["Color"].FromArgb(168, 184, 211)
-        empty.TextAlign = f["ContentAlignment"].MiddleCenter
-        box.Controls.Add(listing)
-        box.Controls.Add(empty)
+        label.ForeColor = f["Color"].FromArgb(211, 224, 250)
         box.Controls.Add(label)
-        return box, listing, empty
+        state["cards"].append(box)
+        return box
 
-    bookmarks_box, bookmarks, bookmarks_empty = section("Bookmarks", "No bookmarks yet")
-    recent_box, recent, recent_empty = section("Recent pages", "No recent pages yet")
-    columns.Controls.Add(bookmarks_box)
-    columns.Controls.Add(recent_box)
+    hero = card("NEW TAB", 64)
+    hero.Dock = f["DockStyle"].Top
+    title = f["Label"]()
+    title.Text = "Pick up where you left off"
+    title.Font = f["Font"]("Segoe UI Semibold", 15.0)
+    title.ForeColor = f["Color"].FromArgb(245, 248, 255)
+    title.Dock = f["DockStyle"].Fill
+    title.Padding = f["Padding"](2, 8, 150, 0)
+    hero.Controls.Add(title)
+    if focus_address is not None:
+        browse = _button(f, "Enter a website", focus_address, 138)
+        style_button(browse, "primary")
+        browse.Dock = f["DockStyle"].Right
+        hero.Controls.Add(browse)
+    hero.Controls[0].BringToFront()
 
-    controls = f["FlowLayoutPanel"]()
-    controls.Dock = f["DockStyle"].Bottom
-    controls.Height = 40
-    controls.WrapContents = False
+    def draw_hero_accent(_, event):
+        width, height = int(hero.Width), int(hero.Height)
+        if width <= 0 or height <= 0:
+            return
+        x = max(0, width - 210)
+        y = -max(18, height // 2)
+        for color, offset, sweep in (
+            ((116, 71, 199), 0, 185),
+            ((83, 218, 184), 18, 145),
+        ):
+            pen = f["Pen"](f["Color"].FromArgb(92, *color), 2.0)
+            try:
+                event.Graphics.DrawArc(pen, f["Rectangle"](x + offset, y, 190, 150), 205, sweep)
+            finally:
+                pen.Dispose()
+    hero.Paint += draw_hero_accent
+
+    quick = f["FlowLayoutPanel"]()
+    quick.Dock = f["DockStyle"].Top
+    quick.Height = 46
+    quick.WrapContents = False
+    quick.Padding = f["Padding"](0, 6, 0, 4)
+    for key, label in (
+        ("downloads", "Downloads"), ("bookmarks", "Bookmarks"),
+        ("history", "History"), ("extensions", "Extensions")
+    ):
+        callback = actions.get(key)
+        if callback is None:
+            continue
+        button = _button(f, label, callback, 116)
+        style_button(button, "tab")
+        quick.Controls.Add(button)
+    state["cards"].append(quick)
+
+    body = f["TableLayoutPanel"]()
+    body.Dock = f["DockStyle"].Fill
+    body.ColumnCount = 2
+    body.RowCount = 1
+    body.ColumnStyles.Add(f["ColumnStyle"](f["SizeType"].Percent, 56.0))
+    body.ColumnStyles.Add(f["ColumnStyle"](f["SizeType"].Percent, 44.0))
+    body.Padding = f["Padding"](0, 0, 0, 8)
+
+    def section(parent, heading, empty_text):
+        box = card(heading)
+        listing = f["ListBox"]()
+        listing.AccessibleName = heading
+        listing.Dock = f["DockStyle"].Fill
+        listing.IntegralHeight = False
+        listing.ItemHeight = 25
+        style_list(listing)
+        box.Controls.Add(listing)
+        box.Controls[0].BringToFront()
+        return box, listing, empty_text
+
+    left = f["Panel"]()
+    left.Dock = f["DockStyle"].Fill
+    left.Padding = f["Padding"](0, 0, 8, 0)
+    saved_box, bookmarks, saved_empty = section(left, "Saved sites", "Use the star button to save a page")
+    recent_box, recent, recent_empty = section(left, "Recent pages", "Pages you open appear here")
+    saved_box.Dock = f["DockStyle"].Top
+    saved_box.Height = 72
+    recent_box.Dock = f["DockStyle"].Fill
+    left.Controls.Add(recent_box)
+    left.Controls.Add(saved_box)
+
+    right = f["Panel"]()
+    right.Dock = f["DockStyle"].Fill
+    right.Padding = f["Padding"](8, 0, 0, 0)
+    session = card("SESSION RESUME", 72)
+    session.Dock = f["DockStyle"].Top
+    session_text = f["Label"]()
+    session_text.Text = "No previous tabs saved."
+    session_text.Dock = f["DockStyle"].Fill
+    session_text.ForeColor = f["Color"].FromArgb(168, 184, 211)
+    session.Controls.Add(session_text)
+    activity = card("DOWNLOAD ACTIVITY")
+    activity.Dock = f["DockStyle"].Fill
+    activity_list = f["ListBox"]()
+    activity_list.AccessibleName = "Download activity"
+    activity_list.Dock = f["DockStyle"].Fill
+    activity_list.IntegralHeight = False
+    activity_list.ItemHeight = 24
+    style_list(activity_list)
+    activity.Controls.Add(activity_list)
+    activity.Controls[0].BringToFront()
+    state["activity_list"] = activity_list
+    session.Controls[0].BringToFront()
+    right.Controls.Add(activity)
+    right.Controls.Add(session)
+    body.Controls.Add(left, 0, 0)
+    body.Controls.Add(right, 1, 0)
+
+    footer = f["FlowLayoutPanel"]()
+    footer.Dock = f["DockStyle"].Bottom
+    footer.Height = 38
+    footer.WrapContents = False
     restore = _button(f, "Restore previous tabs", restore_session, 150)
     style_button(restore, "primary")
     auto_restore = f["CheckBox"]()
     auto_restore.Text = "Restore tabs automatically"
     auto_restore.AutoSize = True
     auto_restore.Checked = bool(store.setting("restore_tabs", False))
-    auto_restore.CheckedChanged += lambda *_: store.set_setting("restore_tabs", bool(auto_restore.Checked))
-    auto_restore.BackColor = f["Color"].FromArgb(29, 42, 70)
+    auto_restore.CheckedChanged += lambda *_: store.set_setting(
+        "restore_tabs", bool(auto_restore.Checked)
+    )
     auto_restore.ForeColor = f["Color"].FromArgb(239, 244, 255)
-    controls.Controls.Add(restore)
-    controls.Controls.Add(auto_restore)
+    footer.Controls.Add(restore)
+    footer.Controls.Add(auto_restore)
 
-    def resize_start(*_):
-        available = max(250, panel.ClientSize.Height - panel.Padding.Vertical)
-        card.Height = max(250, min(320, available))
-        column_height = max(120, card.ClientSize.Height - header.Height - controls.Height - card.Padding.Vertical)
-        columns.Height = column_height
-        section_height = max(112, column_height - columns.Padding.Vertical)
-        bookmarks_box.Height = section_height
-        recent_box.Height = section_height
-        width = max(120, (columns.ClientSize.Width - columns.Padding.Horizontal - 8) // 2)
-        bookmarks_box.Width = width
-        recent_box.Width = width
-    panel.Resize += resize_start
-    columns.Resize += resize_start
-    state = {"bookmarks": [], "recent": []}
+    def fill_list(listing, records, empty_text):
+        listing.Items.Clear()
+        for record in records:
+            listing.Items.Add(_text(record.get("title") or record.get("url") or "Untitled page"))
+        if not records:
+            listing.Items.Add(empty_text)
+
     def fill():
         state["bookmarks"] = list(store.bookmarks() or [])
-        bookmarks.Items.Clear()
-        for record in state["bookmarks"]:
-            bookmarks.Items.Add(_text(record.get("title") or record.get("url", "")))
-        bookmarks_empty.Visible = not state["bookmarks"]
         state["recent"] = list(store.history() or [])[:12]
-        recent.Items.Clear()
-        for record in state["recent"]:
-            recent.Items.Add(_text(record.get("title") or record.get("url", "")))
-        recent_empty.Visible = not state["recent"]
+        fill_list(bookmarks, state["bookmarks"], saved_empty)
+        fill_list(recent, state["recent"], recent_empty)
+        session_tabs = list(store.setting("session_tabs", []) or [])
+        session_text.Text = (
+            "{} tab{} ready to restore".format(
+                len(session_tabs), "" if len(session_tabs) == 1 else "s"
+            )
+            if session_tabs else "No previous tabs saved."
+        )
+        try:
+            current = list(get_downloads() or []) if get_downloads else []
+        except Exception:
+            current = []
+        activity_list.Items.Clear()
+        if not current:
+            activity_list.Items.Add("No active downloads")
+        else:
+            for record in current:
+                if isinstance(record, dict):
+                    title = _text(record.get("title") or record.get("name") or record.get("url"))
+                    status = _text(record.get("status") or record.get("state") or "Active")
+                    progress = _text(record.get("progress"))
+                    suffix = (" · " + progress) if progress else ""
+                    activity_list.Items.Add((title or "Download") + " · " + status + suffix)
+                else:
+                    activity_list.Items.Add(_text(record))
 
-    def open_bookmark(*_):
-        if bookmarks.SelectedIndex >= 0 and bookmarks.SelectedIndex < len(state["bookmarks"]):
-            url = state["bookmarks"][bookmarks.SelectedIndex].get("url")
-            if url: open_address(_text(url))
+    def open_item(listing, records, *_):
+        index = listing.SelectedIndex
+        if 0 <= index < len(records):
+            url = records[index].get("url")
+            if url:
+                open_address(_text(url))
 
-    def open_recent(*_):
-        if recent.SelectedIndex >= 0 and recent.SelectedIndex < len(state["recent"]):
-            url = state["recent"][recent.SelectedIndex].get("url")
-            if url: open_address(_text(url))
-
-    bookmarks.DoubleClick += open_bookmark
-    recent.DoubleClick += open_recent
-    bookmarks.KeyDown += lambda _, event: open_bookmark() if str(event.KeyCode) == "Enter" else None
-    recent.KeyDown += lambda _, event: open_recent() if str(event.KeyCode) == "Enter" else None
-    card.Controls.Add(columns)
-    card.Controls.Add(controls)
-    card.Controls.Add(header)
-    columns.SendToBack()
-    controls.BringToFront()
-    header.BringToFront()
-    panel.Controls.Add(card)
+    bookmarks.Click += lambda *_: open_item(bookmarks, state["bookmarks"])
+    recent.Click += lambda *_: open_item(recent, state["recent"])
+    bookmarks.KeyDown += lambda _, event: open_item(bookmarks, state["bookmarks"]) if str(event.KeyCode) == "Enter" else None
+    recent.KeyDown += lambda _, event: open_item(recent, state["recent"]) if str(event.KeyCode) == "Enter" else None
+    state["fill"] = fill
+    def resize_start(*_):
+        compact = panel.ClientSize.Height < 600
+        panel.Padding = f["Padding"](12 if compact else 16)
+        hero.Height = 64 if compact else 112
+        title.Font = f["Font"]("Segoe UI Semibold", 15.0 if compact else 17.0)
+        quick.Height = 46 if compact else 62
+        quick.Padding = f["Padding"](0, 6 if compact else 10, 0, 4 if compact else 8)
+        footer.Height = 38 if compact else 40
+        body.Padding = f["Padding"](0, 0, 0, 6 if compact else 8)
+        saved_box.Height = max(64, min(96, int(max(1, body.ClientSize.Height) * 0.42)))
+        session.Height = max(64, min(96, saved_box.Height))
+        for surface in (hero, saved_box, recent_box, session, activity):
+            surface.Padding = f["Padding"](7 if compact else 10)
+    panel.Resize += resize_start
+    panel.Controls.Add(body)
+    panel.Controls.Add(quick)
+    panel.Controls.Add(hero)
+    panel.Controls.Add(footer)
+    def dispose_start(*_):
+        timer = state.get("timer")
+        if timer is not None:
+            try:
+                timer.Stop()
+                timer.Dispose()
+            except Exception:
+                pass
+        _START_STATES.pop(id(panel), None)
+    panel.Disposed += dispose_start
     fill()
+    resize_start()
+    refresh_start(panel)
+    animate_start(panel)
+    return panel
+
+
+def refresh_start(panel):
+    """Refresh store-backed dashboard rows and activity without rebuilding controls."""
+    state = _START_STATES.get(id(panel))
+    if state and state.get("fill"):
+        state["fill"]()
+    return panel
+
+
+def animate_start(panel):
+    """Reveal dashboard surfaces in a short staggered, finite entrance."""
+    state = _START_STATES.get(id(panel))
+    if not state or state.get("animated"):
+        return panel
+    state["animated"] = True
+    cards = list(state.get("cards", []))
+    if not _motion_enabled():
+        for control in cards:
+            reveal(control)
+        return panel
+    try:
+        previous = state.get("timer")
+        if previous is not None:
+            previous.Stop()
+            previous.Dispose()
+        from System.Windows.Forms import Timer
+        timer = Timer()
+        timer.Interval = 72
+        index = {"value": 0}
+        def tick(*_):
+            if index["value"] >= len(cards):
+                timer.Stop()
+                timer.Dispose()
+                return
+            reveal(cards[index["value"]])
+            index["value"] += 1
+        timer.Tick += tick
+        state["timer"] = timer
+        timer.Start()
+    except Exception:
+        for control in cards:
+            reveal(control)
     return panel
 
 
