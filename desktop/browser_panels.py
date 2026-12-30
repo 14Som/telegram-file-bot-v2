@@ -74,10 +74,13 @@ def _style_form(form, f):
 def _style_button(button, f, primary=False):
     button.Height = max(int(button.Height or 23), 28)
     button.FlatStyle = f["FlatStyle"].Flat
-    button.FlatAppearance.BorderSize = 0
-    button.BackColor = f["Color"].FromArgb(48, 111, 191) if primary else f["Color"].FromArgb(250, 251, 253)
-    button.ForeColor = f["Color"].FromArgb(29, 42, 70) if primary else f["Color"].FromArgb(239, 244, 255)
-    button.FlatAppearance.MouseOverBackColor = f["Color"].FromArgb(215, 225, 239)
+    button.UseVisualStyleBackColor = False
+    button.FlatAppearance.BorderSize = 1
+    button.FlatAppearance.BorderColor = f["Color"].FromArgb(78, 105, 145)
+    button.BackColor = f["Color"].FromArgb(48, 111, 191) if primary else f["Color"].FromArgb(29, 42, 70)
+    button.ForeColor = f["Color"].FromArgb(250, 252, 255)
+    button.FlatAppearance.MouseOverBackColor = f["Color"].FromArgb(67, 91, 136)
+    button.FlatAppearance.MouseDownBackColor = f["Color"].FromArgb(50, 76, 180)
     return _round(button, f)
 
 

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from fastapi import HTTPException, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from . import appconfig, autoimport, manual_browser, mediatools
 from .catalog import clean_folder_path
@@ -28,7 +29,8 @@ class StartBody(ScopeBody):
     scan_id: str = Field(min_length=32, max_length=32)
     folder: str = Field(min_length=1, max_length=180)
     items: list[Selection] = Field(min_length=1, max_length=autoimport.MAX_BATCH)
-    authorized: bool = False
+    authorized: StrictBool = False
+    delete_after_upload: StrictBool = False
 
 
 def install(app, *, chat_id, spawn, upload_runner, upload_gate, free_name,
@@ -113,13 +115,15 @@ def install(app, *, chat_id, spawn, upload_runner, upload_gate, free_name,
         state, scope, queue, _inbox = context(request)
         try:
             candidates, limited = await asyncio.to_thread(autoimport.scan_folder, body.folder, body.hours,
-                                                          forbidden_root=appconfig.HOME)
+                                                          forbidden_root=appconfig.HOME,
+                              deletion_root=autoimport.downloads_root() if os.name == 'nt' else None)
         except (ValueError, OSError) as exc:
             raise HTTPException(400, str(exc)) from exc
         if scope_for(state) != scope:
             raise HTTPException(409, 'The active vault changed during the scan. Scan again.')
         result = queue.remember_scan(scope, candidates, limited)
         result['thumbnail_available'] = mediatools.tool_path('ffmpeg') is not None
+        result['delete_eligible'] = any(item.get('delete_eligible') for item in candidates)
         return result
 
     @app.get('/api/auto-import/thumbnail')
@@ -153,7 +157,7 @@ def install(app, *, chat_id, spawn, upload_runner, upload_gate, free_name,
             raise HTTPException(400, 'Enter a valid destination folder path using / between folders.')
         try:
             ids = queue.enqueue(scope, body.scan_id, [item.model_dump() for item in body.items],
-                                folder, body.authorized, upload_limit)
+                                folder, body.authorized, upload_limit, body.delete_after_upload)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         start_worker(state, queue, scope)

@@ -1,4 +1,4 @@
-﻿"""Desktop-only import queue for user-authorized, already downloaded videos.
+"""Desktop-only import queue for user-authorized, already downloaded videos.
 
 No external site crawling, link resolution, or browser control. All network
 uploads are performed by the Explorer's existing authenticated upload runner.
@@ -52,7 +52,138 @@ def regular_file(path):
     return info
 
 
-def scan_folder(folder, hours, *, now=None, forbidden_root=None):
+def downloads_root():
+    """Canonical user Downloads root; never honor an arbitrary environment override."""
+    return (Path.home() / 'Downloads').absolute()
+
+
+def _under_root(path, root):
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_reparse(path):
+    try:
+        info = Path(path).lstat()
+        flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+        return bool(getattr(info, 'st_file_attributes', 0) & flag) or stat.S_ISLNK(info.st_mode)
+    except OSError:
+        return True
+
+
+def _safe_download_file(path, root):
+    path = Path(path)
+    root = Path(root).absolute()
+    raw = path.absolute()
+    if not raw.is_absolute() or any(part == '..' for part in raw.parts):
+        return False
+    try:
+        raw.relative_to(root)
+    except ValueError:
+        return False
+    if _is_reparse(root):
+        return False
+    current = raw
+    while True:
+        if _is_reparse(current):
+            return False
+        if current == root:
+            break
+        current = current.parent
+    return path.is_file() and not _is_reparse(path)
+
+def delete_verified_download(job, digest, root=None):
+    """Delete an unchanged verified Downloads file through a native Windows handle."""
+    if os.name != 'nt':
+        return False
+    import ctypes
+    import msvcrt
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    HANDLE = ctypes.c_void_p
+    kernel.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                   ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, HANDLE]
+    kernel.CreateFileW.restype = HANDLE
+    kernel.CloseHandle.argtypes = [HANDLE]
+    kernel.CloseHandle.restype = ctypes.c_int
+    kernel.GetFinalPathNameByHandleW.argtypes = [HANDLE, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+    kernel.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
+    kernel.SetFileInformationByHandle.argtypes = [HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    kernel.SetFileInformationByHandle.restype = ctypes.c_int
+    class BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [('attributes', ctypes.c_uint32), ('created_hi', ctypes.c_uint32), ('created_lo', ctypes.c_uint32),
+                    ('accessed_hi', ctypes.c_uint32), ('accessed_lo', ctypes.c_uint32), ('written_hi', ctypes.c_uint32),
+                    ('written_lo', ctypes.c_uint32), ('volume', ctypes.c_uint32), ('size_hi', ctypes.c_uint32),
+                    ('size_lo', ctypes.c_uint32), ('links', ctypes.c_uint32), ('index_hi', ctypes.c_uint32),
+                    ('index_lo', ctypes.c_uint32)]
+    kernel.GetFileInformationByHandle.argtypes = [HANDLE, ctypes.POINTER(BY_HANDLE_FILE_INFORMATION)]
+    kernel.GetFileInformationByHandle.restype = ctypes.c_int
+    current_root = downloads_root()
+    supplied_root = Path(root).absolute() if root is not None else current_root
+    known_raw = Path.home() / 'Downloads'
+    if known_raw.is_symlink() or supplied_root != current_root:
+        return False
+    path = Path(job['source'])
+    if not _safe_download_file(path, current_root):
+        return False
+    try:
+        expected = path.absolute()
+        before = regular_file(path)
+        if (before.st_size, before.st_mtime_ns) != (int(job['size']), int(job['mtime_ns'])):
+            return False
+        if job.get('st_dev') is None or (before.st_dev, before.st_ino) != (int(job['st_dev']), int(job['st_ino'])):
+            return False
+        handle = kernel.CreateFileW(str(path), 0x80000000 | 0x00010000, 0x00000001, None, 3,
+                                    0x00200000 | 0x00400000, None)
+        invalid = ctypes.c_void_p(-1).value
+        if handle in (None, 0, invalid):
+            return False
+        fd = -1
+        try:
+            final = ctypes.create_unicode_buffer(32768)
+            length = kernel.GetFinalPathNameByHandleW(handle, final, len(final), 0)
+            if not length or length >= len(final):
+                return False
+            final_path = final.value
+            if final_path.startswith('\\\\?\\UNC\\') or final_path.startswith('\\\\.\\'):
+                return False
+            if final_path.startswith('\\\\?\\'):
+                final_path = final_path[4:]
+            if not Path(final_path).drive or os.path.normcase(final_path) != os.path.normcase(str(expected)):
+                return False
+            if not _under_root(final_path, current_root):
+                return False
+            info = BY_HANDLE_FILE_INFORMATION()
+            if not kernel.GetFileInformationByHandle(handle, ctypes.byref(info)) or info.attributes & 0x400:
+                return False
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+            handle = None
+            with os.fdopen(fd, 'rb', closefd=True) as stream:
+                fd = -1
+                stat_info = os.fstat(stream.fileno())
+                if (stat_info.st_size, stat_info.st_mtime_ns, stat_info.st_dev, stat_info.st_ino) != (int(job['size']), int(job['mtime_ns']), int(job['st_dev']), int(job['st_ino'])):
+                    return False
+                hasher = hashlib.sha256()
+                for block in iter(lambda: stream.read(CHUNK), b''):
+                    hasher.update(block)
+                if hasher.hexdigest() != digest:
+                    return False
+                disposition = ctypes.c_ubyte(1)
+                native_handle = HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+                if not kernel.SetFileInformationByHandle(native_handle, 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):
+                    return False
+            return True
+        finally:
+            if handle not in (None, 0, invalid):
+                kernel.CloseHandle(handle)
+            if fd >= 0:
+                os.close(fd)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+def scan_folder(folder, hours, *, now=None, forbidden_root=None, deletion_root=None):
     if hours not in (24, 48, 168):
         raise ValueError('Choose a 24-hour, 48-hour or seven-day scan.')
     raw = Path(folder).expanduser()
@@ -62,6 +193,7 @@ def scan_folder(folder, hours, *, now=None, forbidden_root=None):
         import ctypes
         if ctypes.windll.kernel32.GetDriveTypeW(str(raw.anchor)) not in (2, 3, 6):
             raise ValueError('Choose a local fixed, removable or RAM drive.')
+    scan_root = raw.absolute()
     root = raw.resolve(strict=True)
     if not root.is_dir() or str(root).startswith(('\\\\', '//')):
         raise ValueError('Choose a local folder.')
@@ -72,7 +204,7 @@ def scan_folder(folder, hours, *, now=None, forbidden_root=None):
     now = time.time() if now is None else now
     cutoff = now - hours * 3600
     matches = []
-    for path in root.iterdir():
+    for path in scan_root.iterdir():
         if path.suffix.lower() not in VIDEO_EXTENSIONS:
             continue
         try:
@@ -84,6 +216,10 @@ def scan_folder(folder, hours, *, now=None, forbidden_root=None):
         candidate = {'id': uuid.uuid4().hex, 'source': str(path), 'name': path.name,
                      'size': meta.st_size, 'mtime_ns': meta.st_mtime_ns,
                      'modified_at': meta.st_mtime}
+        if (deletion_root is not None and _safe_download_file(path, deletion_root)
+                and int(meta.st_dev or 0) > 0 and int(meta.st_ino or 0) > 0):
+            candidate.update({'delete_eligible': True, 'st_dev': meta.st_dev, 'st_ino': meta.st_ino,
+                              'downloads_root': str(Path(deletion_root).resolve())})
         matches.append(candidate)
     matches.sort(key=lambda item: (-item['mtime_ns'], item['name'].casefold()))
     return matches[:MAX_SCAN], len(matches) > MAX_SCAN
@@ -401,7 +537,13 @@ class ImportQueue:
                 folder TEXT NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL,
                 size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, created REAL NOT NULL,
                 state TEXT NOT NULL, digest TEXT, staged TEXT, transfer_id TEXT,
-                receipt TEXT, error TEXT)''')
+                receipt TEXT, error TEXT, delete_after_upload INTEGER NOT NULL DEFAULT 0,
+                st_dev INTEGER, st_ino INTEGER, downloads_root TEXT)''')
+            for column, definition in (('delete_after_upload', 'INTEGER NOT NULL DEFAULT 0'), ('st_dev', 'INTEGER'), ('st_ino', 'INTEGER'), ('downloads_root', 'TEXT')):
+                try:
+                    conn.execute(f'ALTER TABLE jobs ADD COLUMN {column} {definition}')
+                except sqlite3.OperationalError:
+                    pass
             conn.execute('CREATE INDEX IF NOT EXISTS import_scope ON jobs(owner,vault,state,created)')
             conn.execute("UPDATE jobs SET state='paused',error='Resume after restart' WHERE state='queued'")
             conn.execute("UPDATE jobs SET state='needs_review',error='Interrupted; inspect the vault before retrying' WHERE state IN ('staging','uploading')")
@@ -417,7 +559,7 @@ class ImportQueue:
         self.scan = {'id': uuid.uuid4().hex, 'scope': scope, 'expiry': time.monotonic() + SCAN_TTL_SECONDS,
                      'items': {item['id']: item for item in candidates}, 'limited': limited}
         return {'scan_id': self.scan['id'], 'limited': limited,
-                'items': [{k: v for k, v in item.items() if k not in {'source', 'mtime_ns'}} for item in candidates]}
+                'items': [{k: v for k, v in item.items() if k not in {'source', 'mtime_ns', 'st_dev', 'st_ino', 'downloads_root'}} for item in candidates]}
 
     def scan_candidate(self, scope, scan_id, item_id):
         scan = self.scan
@@ -434,9 +576,11 @@ class ImportQueue:
         return {'scan_id': current['id'], 'items': [{k: v for k, v in item.items()
                 if k not in {'source', 'path', 'owner', 'vault', 'mtime_ns'}} for item in current['items'].values()]}
 
-    def enqueue(self, scope, scan_id, selected, folder, authorized, max_upload):
+    def enqueue(self, scope, scan_id, selected, folder, authorized, max_upload, delete_after_upload=False):
         if authorized is not True:
             raise ValueError('Confirm that you may upload the selected files.')
+        if type(delete_after_upload) is not bool:
+            raise ValueError('Delete-after-upload must be a boolean.')
         scan = self.scan
         if scan and scan['id'] == scan_id:
             pass
@@ -451,23 +595,27 @@ class ImportQueue:
         item_ids = [entry['id'] for entry in selected]
         if len(set(item_ids)) != len(item_ids) or any(i not in scan['items'] for i in item_ids):
             raise ValueError('Invalid or repeated selection.')
+        if delete_after_upload and (scan is not self.scan or any(not scan['items'][item_id].get('delete_eligible') for item_id in item_ids)):
+            raise ValueError('Permanent deletion is available only for files scanned from the Windows Downloads folder.')
         jobs = []
         for choice in selected:
             candidate = scan['items'][choice['id']]
             if candidate['size'] > max_upload:
                 raise ValueError('A selected file exceeds the existing upload limit.')
             name = safe_name(choice.get('title') or Path(candidate['name']).stem, Path(candidate['name']).suffix)
+            deleting = bool(delete_after_upload and candidate.get('delete_eligible'))
             jobs.append((uuid.uuid4().hex, *scope, folder, candidate['source'], name,
-                         candidate['size'], candidate['mtime_ns'], time.time(), 'queued'))
+                         candidate['size'], candidate['mtime_ns'], time.time(), 'queued', int(deleting),
+                         candidate.get('st_dev'), candidate.get('st_ino'), candidate.get('downloads_root')))
         with self.connect() as conn:
-            conn.executemany('INSERT INTO jobs(id,owner,vault,folder,source,name,size,mtime_ns,created,state) VALUES(?,?,?,?,?,?,?,?,?,?)', jobs)
+            conn.executemany('INSERT INTO jobs(id,owner,vault,folder,source,name,size,mtime_ns,created,state,delete_after_upload,st_dev,st_ino,downloads_root) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)', jobs)
         self.scan = None
         self.browser_scan = None
         return [job[0] for job in jobs]
 
     def list(self, scope):
         with self.connect() as conn:
-            rows = conn.execute('SELECT id,name,folder,size,created,state,transfer_id,receipt,error FROM jobs WHERE owner=? AND vault=? ORDER BY created DESC LIMIT 100', scope).fetchall()
+            rows = conn.execute('SELECT id,name,folder,size,created,state,transfer_id,receipt,error,delete_after_upload FROM jobs WHERE owner=? AND vault=? ORDER BY created DESC LIMIT 100', scope).fetchall()
         return [dict(row) for row in rows]
 
     def claim(self, scope):
@@ -581,6 +729,16 @@ async def run_pending(state, queue, scope, *, scope_for, upload_root, part_size,
                 continue
             receipt = await asyncio.to_thread(verify_receipt, transfer, state.catalog.get, job, split=split)
             queue.update(job_id, state='done', receipt=json.dumps(receipt), error=None)
+            if job.get('delete_after_upload'):
+                if scope_for(state) != scope:
+                    queue.update(job_id, error='Verified upload complete; original was kept because the active vault changed.')
+                else:
+                    try:
+                        deleted = await asyncio.to_thread(delete_verified_download, job, digest, downloads_root())
+                    except Exception:
+                        deleted = False
+                    if not deleted:
+                        queue.update(job_id, error='Verified upload complete; original was not deleted because it changed or was outside Downloads.')
             try:
                 await asyncio.to_thread(remove_stage, staged, queue.staging, job_id)
             except OSError:

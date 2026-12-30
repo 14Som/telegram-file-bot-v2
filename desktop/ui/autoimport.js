@@ -66,13 +66,15 @@
       h("option", { value: "48", text: "Last 48 hours" }),
       h("option", { value: "168", text: "Last 7 days" }));
     const destination = destinationFolderInput("Destination folder", S.folder || "Videos/Imports");
-    const notice = h("p", { class: "modal-note", text: "Open a website in Explorer’s separate browser window. You control navigation and any downloads. Completed approved downloads appear here automatically. Local folder scanning remains available; originals are kept." });
+    const notice = h("p", { class: "modal-note", text: "Open a website in Explorer’s separate browser window. You control navigation and any downloads. Completed approved downloads appear here automatically. Local folder scanning remains available; originals stay unless you explicitly choose permanent deletion after verified upload." });
     const downloadStatus = h("p", { class: "auto-import-meta", role: "status" });
     const results = h("div", { class: "auto-import-list", "aria-label": "Scan results" });
     const queue = h("div", { class: "auto-import-list", "aria-label": "Import queue" });
     const summary = h("span", { class: "auto-import-meta", role: "status", text: "Choose an inbox folder and scan." });
     const message = h("div", { class: "auto-import-message", role: "status" });
     const authorized = h("input", { type: "checkbox", "aria-label": "I have permission to store these files" });
+    const deleteAfter = h("input", { type: "checkbox", "aria-label": "Permanently delete local Downloads copies after verified upload" });
+    const deleteAfterLabel = h("label", { class: "auto-import-confirm", style: "display:none" }, deleteAfter, " Permanently delete local Downloads copies after verified Telegram upload.");
     const selected = new Set();
     let candidates = initial.inbox || [];
     let scanId = initial.inbox_scan_id || "";
@@ -87,6 +89,8 @@
     const scanBtn = btn("Scan folder", "btn", scan);
     const browserInboxBtn = btn("Browser inbox", "btn", () => {
       selected.clear();
+      deleteAfter.checked = false;
+      deleteAfterLabel.style.display = "none";
       scanId = browserInbox.scanId;
       candidates = browserInbox.items;
       renderedSignature = "";
@@ -119,6 +123,7 @@
       field("Local inbox folder (paste the full path)", local),
       h("div", { class: "auto-import-actions" }, hours, scanBtn, browserInboxBtn),
       h("div", { class: "auto-import-actions" }, selectAll, clear, summary),
+      deleteAfterLabel,
       results,
       destination.node,
       h("label", { class: "auto-import-confirm" }, authorized, " I have permission to store the selected files in this vault."),
@@ -145,6 +150,7 @@
       startBtn.disabled = busy || batchRunning || scopeChanged || !scanId || !count || !authorized.checked || !destination.input.value.trim();
       for (const control of rowChecks.values()) control.disabled = busy || scopeChanged;
       authorized.disabled = busy || scopeChanged;
+      deleteAfter.disabled = busy || scopeChanged || deleteAfterLabel.style.display === "none";
       destination.input.disabled = busy || scopeChanged;
       destination.picker.disabled = busy || scopeChanged;
     }
@@ -206,6 +212,8 @@
       busy = true;
       scanId = "";
       selected.clear();
+      deleteAfter.checked = false;
+      deleteAfterLabel.style.display = "none";
       candidates = [];
       authorized.checked = false;
       rowChecks.clear();
@@ -217,6 +225,8 @@
         const data = await api("/api/auto-import/scan", { method: "POST", body: { folder: local.value.trim(), hours: Number(hours.value) } });
         scanId = data.scan_id;
         candidates = data.items || [];
+        deleteAfter.checked = false;
+        deleteAfterLabel.style.display = data.delete_eligible ? "block" : "none";
         renderedSignature = "";
         renderResults(candidates, Boolean(data.thumbnail_available));
         setMessage((data.limited ? "Showing newest 500 matches. Narrow the scan if needed." : `${candidates.length} recent videos found.`) + (!data.thumbnail_available && candidates.length ? " Local previews require Explorer’s optional FFmpeg helper." : ""));
@@ -238,12 +248,15 @@
         const data = await api("/api/auto-import/start", { method: "POST", body: {
           scan_id: scanId, vault: intendedVault, owner: intendedOwner, folder: destination.input.value.trim(),
           authorized: authorized.checked,
+          delete_after_upload: deleteAfter.checked === true,
           items: candidates.filter(item => selected.has(item.id)).map(item => ({ id: item.id, title: item.title.trim() }))
         }});
         batchRunning = true;
         scanId = "";
         selected.clear();
         authorized.checked = false;
+        deleteAfter.checked = false;
+        deleteAfterLabel.style.display = "none";
         candidates = [];
         rowChecks.clear();
         results.replaceChildren();
@@ -305,6 +318,7 @@
           browserInbox = { scanId: data.inbox_scan_id || "", items: data.inbox || [],
             thumbnails: Boolean(data.thumbnail_available) };
           if (!scanId || scanId === browserInbox.scanId) {
+            if (!scanId) { deleteAfter.checked = false; deleteAfterLabel.style.display = "none"; }
             const oldTitles = new Map(candidates.map(item => [item.id, item.title]));
             scanId = browserInbox.scanId;
             candidates = browserInbox.items;
@@ -331,6 +345,8 @@
     }
 
     authorized.addEventListener("change", updateControls);
+    deleteAfter.addEventListener("change", updateControls);
+    local.addEventListener("input", () => { deleteAfter.checked = false; deleteAfterLabel.style.display = "none"; });
     destination.input.addEventListener("input", updateControls);
     openModal({ title: "Auto Downloader", subtitle: "Website browser and local video import", wide: true, content: panel,
       actions: [{ label: "Close", onClick: closeModal }] });
