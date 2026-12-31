@@ -73,29 +73,23 @@
     const summary = h("span", { class: "auto-import-meta", role: "status", text: "Choose an inbox folder and scan." });
     const message = h("div", { class: "auto-import-message", role: "status" });
     const authorized = h("input", { type: "checkbox", "aria-label": "I have permission to store these files" });
-    const deleteAfter = h("input", { type: "checkbox", "aria-label": "Permanently delete local Downloads copies after verified upload" });
-    const deleteAfterLabel = h("label", { class: "auto-import-confirm", style: "display:none" }, deleteAfter, " Permanently delete local Downloads copies after verified Telegram upload.");
+    const deleteAfter = h("input", { type: "checkbox", "aria-label": "Permanently delete Downloads copies after verified upload" });
+    const deleteAfterLabel = h("label", { class: "auto-import-confirm", style: "display:none" }, deleteAfter, " Permanently delete Downloads copies after verified Telegram upload.");
+    const alreadyResults = h("div", { class: "auto-import-list", "aria-label": "Already uploaded local copies" });
+    const uploadedSelected = new Set();
     const selected = new Set();
-    let candidates = initial.inbox || [];
-    let scanId = initial.inbox_scan_id || "";
-    let browserInbox = { scanId, items: candidates, thumbnails: Boolean(initial.thumbnail_available) };
+    let candidates = [];
+    let uploadedCandidates = [];
+    let scanId = "";
     let renderedSignature = "";
     let busy = false;
     let batchRunning = Boolean(initial.running);
     let scopeChanged = false;
+    let browserAutoStarted = false;
     let requestInFlight = false;
     const rowChecks = new Map();
     const browserBtn = btn("Open website browser", "btn primary", openBrowser);
     const scanBtn = btn("Scan folder", "btn", scan);
-    const browserInboxBtn = btn("Browser inbox", "btn", () => {
-      selected.clear();
-      deleteAfter.checked = false;
-      deleteAfterLabel.style.display = "none";
-      scanId = browserInbox.scanId;
-      candidates = browserInbox.items;
-      renderedSignature = "";
-      renderResults(candidates, browserInbox.thumbnails);
-    });
     const selectAll = btn("Select up to 50", "btn", () => {
       selected.clear();
       for (const item of candidates.slice(0, maxBatch)) selected.add(item.id);
@@ -110,6 +104,7 @@
     const startBtn = btn("Upload selected", "btn primary", start);
     const resumeBtn = btn("Resume paused", "btn", () => queueAction("resume"));
     const cancelBtn = btn("Cancel remaining", "btn", () => queueAction("cancel-pending"));
+    const deleteUploadedBtn = btn("Delete local copies", "btn", deleteUploaded);
     const destinationScope = h("span", { class: "auto-import-meta", role: "status" });
     const refreshDestinationScope = () => {
       const folder = destination.input.value.trim() || "(choose or enter a folder)";
@@ -121,10 +116,12 @@
       h("div", { class: "auto-import-actions" }, browserBtn),
       h("div", { class: "auto-import-scope" }, h("strong", { text: initial.vault_title }), destinationScope),
       field("Local inbox folder (paste the full path)", local),
-      h("div", { class: "auto-import-actions" }, hours, scanBtn, browserInboxBtn),
+      h("div", { class: "auto-import-actions" }, hours, scanBtn),
       h("div", { class: "auto-import-actions" }, selectAll, clear, summary),
       deleteAfterLabel,
       results,
+      h("h3", { text: "Already uploaded" }), alreadyResults,
+      h("div", { class: "auto-import-actions" }, deleteUploadedBtn),
       destination.node,
       h("label", { class: "auto-import-confirm" }, authorized, " I have permission to store the selected files in this vault."),
       h("div", { class: "auto-import-actions" }, startBtn, message),
@@ -144,15 +141,15 @@
       if (scanId) summary.textContent = `${count} selected · ${fmtSize(bytes)}`;
       browserBtn.disabled = busy || scopeChanged;
       scanBtn.disabled = busy || scopeChanged;
-      browserInboxBtn.disabled = busy || scopeChanged || !browserInbox.scanId;
       selectAll.disabled = busy || !candidates.length || scopeChanged;
       clear.disabled = busy || !count;
       startBtn.disabled = busy || batchRunning || scopeChanged || !scanId || !count || !authorized.checked || !destination.input.value.trim();
       for (const control of rowChecks.values()) control.disabled = busy || scopeChanged;
       authorized.disabled = busy || scopeChanged;
       deleteAfter.disabled = busy || scopeChanged || deleteAfterLabel.style.display === "none";
-      destination.input.disabled = busy || scopeChanged;
-      destination.picker.disabled = busy || scopeChanged;
+      deleteUploadedBtn.disabled = busy || scopeChanged || !uploadedSelected.size || !scanId;
+      destination.input.disabled = busy || scopeChanged || browserAutoStarted;
+      destination.picker.disabled = busy || scopeChanged || browserAutoStarted;
     }
 
     function renderResults(items, thumbnails) {
@@ -196,13 +193,52 @@
       updateControls();
     }
 
+    function renderUploaded(items) {
+      uploadedCandidates = items || [];
+      alreadyResults.replaceChildren();
+      if (!uploadedCandidates.length) {
+        alreadyResults.append(h("p", { class: "auto-import-empty", text: "No already uploaded local copies found." }));
+        updateControls();
+        return;
+      }
+      for (const item of uploadedCandidates) {
+        const checkbox = h("input", { type: "checkbox", "aria-label": `Delete local copy of ${item.name}` });
+        checkbox.checked = uploadedSelected.has(item.id);
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) uploadedSelected.add(item.id); else uploadedSelected.delete(item.id);
+          updateControls();
+        });
+        alreadyResults.append(h("div", { class: "auto-import-row" }, checkbox,
+          h("div", { class: "auto-import-file" },
+            h("span", { class: "auto-import-name", text: item.name }),
+            h("span", { class: "auto-import-meta", text: `${fmtSize(item.size)} · verified upload` }))));
+      }
+      updateControls();
+    }
+
+    async function deleteUploaded() {
+      if (deleteUploadedBtn.disabled) return;
+      busy = true; updateControls();
+      try {
+        const data = await api("/api/auto-import/delete-uploaded", { method: "POST", body: {
+          scan_id: scanId, vault: intendedVault, owner: intendedOwner,
+          items: uploadedCandidates.filter(item => uploadedSelected.has(item.id)).map(item => ({ id: item.id }))
+        }});
+        setMessage(`${data.deleted || 0} local copy(s) deleted.` + ((data.skipped || []).length ? ` ${data.skipped.join(" ")}` : ""), Boolean((data.skipped || []).length));
+        uploadedSelected.clear(); scanId = ""; uploadedCandidates = []; alreadyResults.replaceChildren();
+        renderResults([], false); updateControls();
+      } catch (error) { setMessage(error.message, true); }
+      finally { busy = false; updateControls(); }
+    }
+
     async function openBrowser() {
       if (busy || scopeChanged) return;
       busy = true;
       updateControls();
       try {
-        const result = await api("/api/auto-import/browser", { method: "POST", body: { owner: intendedOwner, vault: intendedVault } });
-        setMessage(result.already_open ? "Website browser is already open. Select its window from the taskbar." : "Website browser is opening in a separate Explorer window.");
+        const result = await api("/api/auto-import/browser", { method: "POST", body: { owner: intendedOwner, vault: intendedVault, folder: destination.input.value.trim() } });
+        browserAutoStarted = true;
+        setMessage(result.already_open ? "Website browser is already open. Completed downloads upload automatically to the selected destination." : "Website browser is opening. Completed downloads upload automatically to the selected destination.");
       } catch (error) { setMessage(error.message, true); }
       finally { busy = false; updateControls(); }
     }
@@ -211,7 +247,7 @@
       if (busy || scopeChanged) return;
       busy = true;
       scanId = "";
-      selected.clear();
+      selected.clear(); uploadedSelected.clear(); uploadedCandidates = []; alreadyResults.replaceChildren();
       deleteAfter.checked = false;
       deleteAfterLabel.style.display = "none";
       candidates = [];
@@ -225,6 +261,7 @@
         const data = await api("/api/auto-import/scan", { method: "POST", body: { folder: local.value.trim(), hours: Number(hours.value) } });
         scanId = data.scan_id;
         candidates = data.items || [];
+         renderUploaded(data.uploaded_items || []);
         deleteAfter.checked = false;
         deleteAfterLabel.style.display = data.delete_eligible ? "block" : "none";
         renderedSignature = "";
@@ -314,20 +351,6 @@
           stopMonitor();
           return;
         }
-        if (!scanId || scanId === data.inbox_scan_id) {
-          browserInbox = { scanId: data.inbox_scan_id || "", items: data.inbox || [],
-            thumbnails: Boolean(data.thumbnail_available) };
-          if (!scanId || scanId === browserInbox.scanId) {
-            if (!scanId) { deleteAfter.checked = false; deleteAfterLabel.style.display = "none"; }
-            const oldTitles = new Map(candidates.map(item => [item.id, item.title]));
-            scanId = browserInbox.scanId;
-            candidates = browserInbox.items;
-            for (const item of candidates) {
-              if (oldTitles.has(item.id)) item.title = oldTitles.get(item.id);
-            }
-            renderResults(candidates, browserInbox.thumbnails);
-          }
-        }
         const activeDownloads = (data.inbox_activity || []).filter(item => item.state !== "ready");
         downloadStatus.textContent = activeDownloads.map(item => {
           const total = Number(item.total || 0);
@@ -346,7 +369,7 @@
 
     authorized.addEventListener("change", updateControls);
     deleteAfter.addEventListener("change", updateControls);
-    local.addEventListener("input", () => { deleteAfter.checked = false; deleteAfterLabel.style.display = "none"; });
+    local.addEventListener("input", () => { deleteAfter.checked = false; deleteAfterLabel.style.display = "none"; uploadedSelected.clear(); uploadedCandidates = []; alreadyResults.replaceChildren(); updateControls(); });
     destination.input.addEventListener("input", updateControls);
     openModal({ title: "Auto Downloader", subtitle: "Website browser and local video import", wide: true, content: panel,
       actions: [{ label: "Close", onClick: closeModal }] });

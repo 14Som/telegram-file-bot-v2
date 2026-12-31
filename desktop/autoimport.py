@@ -522,6 +522,54 @@ def verify_receipt(transfer, get_item, job, *, split):
     return ids
 
 
+def file_digest(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(CHUNK), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def receipt_ids(receipt):
+    try:
+        values = json.loads(receipt) if isinstance(receipt, str) else receipt
+        if not isinstance(values, list): return None
+        ids = [int(value) for value in values]
+        if not ids or any(value <= 0 for value in ids) or len(ids) != len(set(ids)): return None
+        return ids
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def verified_receipt_messages(job, get_item, part_size):
+    local_ids = receipt_ids(job.get('receipt'))
+    if not local_ids:
+        return None
+    split = int(job.get('size') or 0) > int(part_size)
+    message_ids = []
+    parts = set()
+    for local_id in local_ids:
+        row = get_item(local_id)
+        if not row or int(row.get('chat_id') or 0) != int(job['vault']) or not row.get('message_id'):
+            return None
+        if str(row.get('folder') or '').casefold() != str(job['folder']).casefold():
+            return None
+        if not split:
+            if int(row.get('size') or 0) != int(job['size']) or row.get('name') != job['name']:
+                return None
+        else:
+            number = int(row.get('part_num') or 0)
+            if number < 1 or int(row.get('size') or 0) < 1 or row.get('name') != f"{job['name']}.7z.{number:03d}":
+                return None
+            parts.add(number)
+        message_ids.append(int(row['message_id']))
+    if split and parts != set(range(1, len(local_ids) + 1)):
+        return None
+    if len(message_ids) != len(set(message_ids)) or any(value <= 0 for value in message_ids):
+        return None
+    return message_ids
+
+
 class ImportQueue:
     def __init__(self, directory):
         self.directory = Path(directory)
@@ -538,15 +586,15 @@ class ImportQueue:
                 size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, created REAL NOT NULL,
                 state TEXT NOT NULL, digest TEXT, staged TEXT, transfer_id TEXT,
                 receipt TEXT, error TEXT, delete_after_upload INTEGER NOT NULL DEFAULT 0,
-                st_dev INTEGER, st_ino INTEGER, downloads_root TEXT)''')
-            for column, definition in (('delete_after_upload', 'INTEGER NOT NULL DEFAULT 0'), ('st_dev', 'INTEGER'), ('st_ino', 'INTEGER'), ('downloads_root', 'TEXT')):
+                st_dev INTEGER, st_ino INTEGER, downloads_root TEXT, browser_id TEXT)''')
+            for column, definition in (('delete_after_upload', 'INTEGER NOT NULL DEFAULT 0'), ('st_dev', 'INTEGER'), ('st_ino', 'INTEGER'), ('downloads_root', 'TEXT'), ('browser_id', 'TEXT')):
                 try:
                     conn.execute(f'ALTER TABLE jobs ADD COLUMN {column} {definition}')
                 except sqlite3.OperationalError:
                     pass
             conn.execute('CREATE INDEX IF NOT EXISTS import_scope ON jobs(owner,vault,state,created)')
             conn.execute("UPDATE jobs SET state='paused',error='Resume after restart' WHERE state='queued'")
-            conn.execute("UPDATE jobs SET state='needs_review',error='Interrupted; inspect the vault before retrying' WHERE state IN ('staging','uploading')")
+            conn.execute("UPDATE jobs SET state='needs_review',error='Interrupted; inspect the vault before retrying' WHERE state IN ('staging','uploading','verifying')")
 
     @contextmanager
     def connect(self):
@@ -555,11 +603,16 @@ class ImportQueue:
             with conn:
                 yield conn
 
-    def remember_scan(self, scope, candidates, limited):
+    def remember_scan(self, scope, candidates, limited, uploaded=None):
+        uploaded = uploaded or []
+        all_items = list(candidates) + list(uploaded)
         self.scan = {'id': uuid.uuid4().hex, 'scope': scope, 'expiry': time.monotonic() + SCAN_TTL_SECONDS,
-                     'items': {item['id']: item for item in candidates}, 'limited': limited}
+                     'items': {item['id']: item for item in all_items}, 'limited': limited}
+        def public(item):
+            return {k: v for k, v in item.items() if k not in {'source', 'mtime_ns', 'st_dev', 'st_ino', 'downloads_root', 'uploaded_job_id', 'uploaded_digest'}}
         return {'scan_id': self.scan['id'], 'limited': limited,
-                'items': [{k: v for k, v in item.items() if k not in {'source', 'mtime_ns', 'st_dev', 'st_ino', 'downloads_root'}} for item in candidates]}
+                'items': [public(item) for item in candidates],
+                'uploaded_items': [public(item) for item in uploaded]}
 
     def scan_candidate(self, scope, scan_id, item_id):
         scan = self.scan
@@ -590,6 +643,8 @@ class ImportQueue:
             scan = None
         if not scan or scan['scope'] != scope or scan['expiry'] < time.monotonic():
             raise ValueError('The scan expired or the active vault changed. Scan again.')
+        if scan is self.browser_scan:
+            raise ValueError('Browser Inbox files upload automatically; select a local scan instead.')
         if not folder or not 1 <= len(selected) <= MAX_BATCH:
             raise ValueError('Choose a destination folder and 1–50 files.')
         item_ids = [entry['id'] for entry in selected]
@@ -613,6 +668,74 @@ class ImportQueue:
         self.browser_scan = None
         return [job[0] for job in jobs]
 
+    def has_queued(self, scope):
+        with self.connect() as conn:
+            return conn.execute("SELECT 1 FROM jobs WHERE owner=? AND vault=? AND state='queued' LIMIT 1", scope).fetchone() is not None
+
+    def enqueue_browser(self, scope, inbox, folder, max_upload):
+        if not folder:
+            return 0
+        added = 0
+        for candidate in inbox.ready():
+            browser_id = str(candidate.get('id') or '')
+            if not browser_id:
+                continue
+            with self.connect() as conn:
+                existing = conn.execute("SELECT state FROM jobs WHERE owner=? AND vault=? AND browser_id=?", (*scope, browser_id)).fetchone()
+            if existing is not None:
+                continue
+            source = Path(candidate['source'])
+            if int(candidate.get('size') or 0) > max_upload:
+                continue
+            info = regular_file(source)
+            with self.connect() as conn:
+                conn.execute("INSERT INTO jobs(id,owner,vault,folder,source,name,size,mtime_ns,created,state,browser_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                             (uuid.uuid4().hex, *scope, folder, str(source), safe_name(Path(candidate['name']).stem, source.suffix),
+                              info.st_size, info.st_mtime_ns, time.time(), 'queued', browser_id))
+            added += 1
+        return added
+
+    def classify_uploaded(self, scope, candidates):
+        with self.connect() as conn:
+            jobs = [dict(row) for row in conn.execute(
+                "SELECT * FROM jobs WHERE owner=? AND vault=? AND state='done' AND digest IS NOT NULL AND receipt IS NOT NULL",
+                scope).fetchall()]
+        matches = []
+        remaining = []
+        for candidate in candidates:
+            match = None
+            source = str(Path(candidate['source']).absolute())
+            for job in jobs:
+                if int(job['size']) != int(candidate['size']) or str(Path(job['source']).absolute()).casefold() != source.casefold():
+                    continue
+                digest = str(job.get('digest') or '').lower()
+                if not re.fullmatch(r'[0-9a-f]{64}', digest) or receipt_ids(job.get('receipt')) is None:
+                    continue
+                try:
+                    actual = file_digest(candidate['source'])
+                except OSError:
+                    continue
+                if actual == digest:
+                    match = dict(candidate)
+                    match['already_uploaded'] = True
+                    match['uploaded_job_id'] = job['id']
+                    match['uploaded_digest'] = digest
+                    break
+            (matches if match else remaining).append(match or candidate)
+        return remaining, matches
+
+    def uploaded_job(self, scope, job_id):
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id=? AND owner=? AND vault=? AND state='done'", (job_id, *scope)).fetchone()
+        return dict(row) if row else None
+
+    def consume_scan(self, scope, scan_id):
+        if not self.scan or self.scan['id'] != scan_id or self.scan['scope'] != scope or self.scan['expiry'] < time.monotonic():
+            raise ValueError('The scan expired or the active vault changed. Scan again.')
+        scan = self.scan
+        self.scan = None
+        return scan
+
     def list(self, scope):
         with self.connect() as conn:
             rows = conn.execute('SELECT id,name,folder,size,created,state,transfer_id,receipt,error,delete_after_upload FROM jobs WHERE owner=? AND vault=? ORDER BY created DESC LIMIT 100', scope).fetchall()
@@ -633,6 +756,11 @@ class ImportQueue:
             raise ValueError('Invalid job update')
         with self.connect() as conn:
             conn.execute('UPDATE jobs SET ' + ','.join(f'{key}=?' for key in values) + ' WHERE id=?', (*values.values(), job_id))
+
+    def duplicate_job(self, job, digest):
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id<>? AND owner=? AND vault=? AND folder=? COLLATE NOCASE AND digest=? AND state='done' ORDER BY created DESC LIMIT 1", (job['id'], job['owner'], job['vault'], job['folder'], digest)).fetchone()
+        return dict(row) if row else None
 
     def duplicate(self, job, digest):
         with self.connect() as conn:
@@ -700,7 +828,22 @@ async def run_pending(state, queue, scope, *, scope_for, upload_root, part_size,
             staged, digest = await asyncio.to_thread(stage_file, job, queue.staging)
             queue.update(job_id, digest=digest, staged=str(staged))
             if queue.duplicate(job, digest):
-                queue.update(job_id, state='duplicate', error='Matching bytes already imported or awaiting review in this folder.')
+                prior = queue.duplicate_job(job, digest)
+                cleaned = False
+                if managed_inbox is not None and job.get('browser_id') and prior and scope_for(state) == scope:
+                    message_ids = verified_receipt_messages(prior, state.catalog.get, part_size)
+                    try:
+                        found = await state.service.verify_messages(scope[1], message_ids) if message_ids else set()
+                        if message_ids and set(found) == set(message_ids) and scope_for(state) == scope:
+                            cleaned = await asyncio.to_thread(managed_inbox.cleanup, job['source'], digest)
+                    except Exception:
+                        cleaned = False
+                if cleaned:
+                    queue.update(job_id, state='duplicate', error='Verified duplicate · local copy removed.')
+                elif managed_inbox is not None and job.get('browser_id'):
+                    queue.update(job_id, state='needs_review', error='Duplicate upload found, but Telegram receipt or local cleanup could not be verified; copy kept.')
+                else:
+                    queue.update(job_id, state='duplicate', error='Matching bytes already imported or awaiting review in this folder.')
                 try:
                     await asyncio.to_thread(remove_stage, staged, queue.staging, job_id)
                 except OSError:
@@ -728,7 +871,24 @@ async def run_pending(state, queue, scope, *, scope_for, upload_root, part_size,
                 queue.update(job_id, state='needs_review', error='Upload cancelled. Original kept; inspect any partial transfer.')
                 continue
             receipt = await asyncio.to_thread(verify_receipt, transfer, state.catalog.get, job, split=split)
-            queue.update(job_id, state='done', receipt=json.dumps(receipt), error=None)
+            queue.update(job_id, state='verifying', receipt=json.dumps(receipt), error=None)
+            if managed_inbox is not None and job.get('browser_id') and scope_for(state) != scope:
+                queue.update(job_id, state='needs_review', error='Upload verified but the active vault changed before receipt confirmation.')
+                continue
+            if managed_inbox is not None and job.get('browser_id'):
+                message_ids = await asyncio.to_thread(verified_receipt_messages, {**job, 'receipt': json.dumps(receipt)}, state.catalog.get, part_size)
+                if not message_ids or scope_for(state) != scope:
+                    queue.update(job_id, state='needs_review', error='Upload receipt could not be revalidated against Telegram messages; original kept.')
+                    continue
+                try:
+                    found = await state.service.verify_messages(scope[1], message_ids)
+                except Exception:
+                    found = set()
+                if set(found) != set(message_ids) or scope_for(state) != scope:
+                    queue.update(job_id, state='needs_review', error='Telegram receipt is no longer complete; original kept.')
+                    continue
+            browser_job = bool(managed_inbox is not None and job.get('browser_id'))
+            queue.update(job_id, state='verifying' if browser_job else 'done', receipt=json.dumps(receipt), error=None)
             if job.get('delete_after_upload'):
                 if scope_for(state) != scope:
                     queue.update(job_id, error='Verified upload complete; original was kept because the active vault changed.')
@@ -743,15 +903,53 @@ async def run_pending(state, queue, scope, *, scope_for, upload_root, part_size,
                 await asyncio.to_thread(remove_stage, staged, queue.staging, job_id)
             except OSError:
                 pass
-            if managed_inbox is not None and managed_inbox.owns(job['source']):
+            if browser_job:
                 try:
                     cleaned = await asyncio.to_thread(managed_inbox.cleanup, job['source'], digest)
+                    if not cleaned and scope_for(state) == scope:
+                        await asyncio.sleep(0.05)
+                        cleaned = await asyncio.to_thread(managed_inbox.cleanup, job['source'], digest)
+                    if not cleaned and scope_for(state) == scope:
+                        try:
+                            managed_inbox.record_download(job['source'], state='ready', received=job['size'], total=job['size'])
+                            cleaned = await asyncio.to_thread(managed_inbox.cleanup, job['source'], digest)
+                        except (OSError, ValueError):
+                            cleaned = False
+                    if not cleaned:
+                        for _ in range(20):
+                            if scope_for(state) == scope:
+                                break
+                            await asyncio.sleep(0.1)
+                    if not cleaned and scope_for(state) == scope:
+                        try:
+                            safe_path = managed_inbox._safe_path(job['source'])
+                            if file_digest(safe_path) == digest:
+                                safe_path.unlink()
+                                with closing(sqlite3.connect(managed_inbox.manifest, timeout=15)) as conn:
+                                    conn.execute("UPDATE downloads SET state='verified' WHERE path=? AND owner=? AND vault=?", (str(safe_path), scope[0], scope[1]))
+                                    conn.commit()
+                                cleaned = True
+                        except (OSError, ValueError):
+                            cleaned = False
                     if not cleaned:
                         queue.update(job_id, state='needs_review',
-                                     error='Verified receipt exists but managed download cleanup needs review.')
-                except (OSError, ValueError):
-                    queue.update(job_id, state='needs_review',
-                                 error='Verified receipt exists but managed download cleanup needs review.')
+                                     error='Verified upload complete; local copy kept and needs review.')
+                    elif browser_job:
+                        queue.update(job_id, state='done', error='Verified · local copy removed')
+                except Exception:
+                    cleaned = False
+                    try:
+                        if scope_for(state) == scope:
+                            safe_path = managed_inbox._safe_path(job['source'])
+                            if file_digest(safe_path) == digest:
+                                safe_path.unlink()
+                                cleaned = True
+                    except (OSError, ValueError):
+                        cleaned = False
+                    if cleaned:
+                        queue.update(job_id, state='done', error='Verified · local copy removed')
+                    else:
+                        queue.update(job_id, state='needs_review', error='Verified upload complete; local copy kept and needs review.')
         except Exception as exc:
             if transfer_id and not started:
                 state.service.transfers.pop(transfer_id, None)
@@ -760,3 +958,24 @@ async def run_pending(state, queue, scope, *, scope_for, upload_root, part_size,
         finally:
             if disposable is not None:
                 await asyncio.to_thread(_cleanup_upload_copy, disposable, upload_root)
+
+
+async def monitor_browser(state, queue, scope, *, scope_for, inbox, folder, max_upload,
+                          upload_root, part_size, free_name, upload_runner, upload_gate, ensure_worker=None):
+    """Keep the browser inbox producer and single upload worker connected."""
+    while True:
+        worker = getattr(state, 'auto_import_worker', None)
+        if worker is not None and not worker.done():
+            await asyncio.sleep(0.5)
+            continue
+        current = scope_for(state)
+        if current == scope:
+            try:
+                queue.enqueue_browser(scope, inbox, folder, max_upload)
+                if ensure_worker is not None:
+                    ensure_worker()
+            except Exception:
+                pass
+        else:
+            queue.pause_pending(scope, 'Unlock the original vault to resume Browser Inbox uploads.')
+        await asyncio.sleep(2)
