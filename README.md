@@ -34,7 +34,8 @@ click the chip for the last heartbeat, bot version and the file count it indexes
 - [2.6.56 for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.56) redesigns the Auto Downloader browser workspace and its new-tab interactions.
 - [2.6.57 for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.57) adds a close button to every browser tab and selects a neighboring tab after closing the active one.
 - [2.6.58 for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.58) adds opt-in local cleanup after verified Auto Downloader uploads from Windows Downloads.
-- [2.6.59 latest stable for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.59) automatically uploads Browser inbox videos, verifies Telegram copies before local cleanup, and separates already uploaded files in Downloads scans.
+- [2.6.59 for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.59) automatically uploads Browser inbox videos, verifies Telegram copies before local cleanup, and separates already uploaded files in Downloads scans.
+- [2.6.60 latest stable for Windows](https://github.com/14Som/telegram-file-bot-v2/releases/tag/v2.6.60) hardens automatic cleanup with pinned file generations and live Telegram document verification, adds restart-safe recheck and PC storage reporting, and refreshes Auto Downloader and Transfer Center; uncertain copies are retained for review.
 
 Use [all releases](https://github.com/14Som/telegram-file-bot-v2/releases) to pick an older build.
 

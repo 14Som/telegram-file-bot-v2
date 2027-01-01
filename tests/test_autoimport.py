@@ -1,5 +1,6 @@
 """Offline tests: synthetic file fixtures, no account or remote media."""
 import asyncio
+import concurrent.futures
 import os
 import shutil
 import subprocess
@@ -215,6 +216,60 @@ class AutoImportTests(unittest.TestCase):
         managed.record_download(partial, state='ready', received=20, total=20, name='partial')
         self.assertEqual(managed.ready(), [])
         self.assertEqual(managed.activity()[0]['state'], 'needs_review')
+
+    def test_cleanup_rejects_same_bytes_replacement_at_old_path(self):
+        managed = ai.ManagedInbox(self.root / 'managed', self.scope)
+        original = managed.directory / 'owned.mp4'
+        original.write_bytes(self.data)
+        managed.register(original, name='owned')
+        moved = managed.directory / 'renamed.mp4'
+        original.replace(moved)
+        original.write_bytes(self.data)
+        self.assertFalse(managed.cleanup(original, ai.file_digest(original)))
+        self.assertTrue(original.is_file())
+        self.assertTrue(moved.is_file())
+
+    def test_manifest_review_cannot_be_forced_ready(self):
+        managed = ai.ManagedInbox(self.root / 'managed', self.scope)
+        original = managed.directory / 'owned.mp4'
+        original.write_bytes(self.data)
+        managed.register(original, name='owned')
+        managed.record_download(original, state='needs_review')
+        record = managed.register(original, name='owned')
+        self.assertEqual(record['state'], 'needs_review')
+        self.assertFalse(managed.cleanup(original, ai.file_digest(original)))
+        self.assertTrue(original.is_file())
+
+    def test_cleanup_rejects_reregistered_generation(self):
+        managed = ai.ManagedInbox(self.root / 'managed', self.scope)
+        original = managed.directory / 'owned.mp4'
+        original.write_bytes(self.data)
+        first = managed.register(original, name='owned')
+        managed.register(original, name='owned')
+        self.assertFalse(managed.cleanup(original, ai.file_digest(original), first))
+        self.assertTrue(original.is_file())
+
+    def test_browser_enqueue_is_unique_under_concurrency(self):
+        managed = ai.ManagedInbox(self.root / 'managed', self.scope)
+        for index in range(6):
+            path = managed.directory / f'{index}.mp4'
+            path.write_bytes(self.data)
+            managed.register(path, name=path.name)
+        queue = ai.ImportQueue(self.root / 'concurrent-queue')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            counts = list(pool.map(lambda _: queue.enqueue_browser(
+                self.scope, managed, 'Videos', 10**9), range(6)))
+        self.assertEqual(sum(counts), 6)
+        self.assertEqual(len(queue.list(self.scope)), 6)
+
+    def test_browser_destination_is_scoped_and_attached_to_new_rows(self):
+        managed = ai.ManagedInbox(self.root / 'managed', self.scope, default_folder='Videos/Old')
+        managed.set_destination('Videos/New')
+        path = managed.directory / 'placed.mp4'
+        path.write_bytes(self.data)
+        record = managed.register(path, name='placed')
+        self.assertEqual(record['destination'], 'Videos/New')
+        self.assertEqual(managed.destination(), 'Videos/New')
 
 
 if __name__ == '__main__':

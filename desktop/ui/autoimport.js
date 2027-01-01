@@ -89,6 +89,10 @@
     let requestInFlight = false;
     const rowChecks = new Map();
     const browserBtn = btn("Open website browser", "btn primary", openBrowser);
+    const browserStatus = h("span", { class: "auto-import-browser-status", role: "status",
+      text: initial.browser_monitor_error
+        ? initial.browser_monitor_error
+        : (initial.monitor_active ? `Monitor ready · ${initial.browser_folder}` : "Monitor not started") });
     const scanBtn = btn("Scan folder", "btn", scan);
     const selectAll = btn("Select up to 50", "btn", () => {
       selected.clear();
@@ -102,31 +106,66 @@
       updateControls();
     });
     const startBtn = btn("Upload selected", "btn primary", start);
-    const resumeBtn = btn("Resume paused", "btn", () => queueAction("resume"));
+    const resumeBtn = btn("Resume available", "btn", () => queueAction("resume"));
     const cancelBtn = btn("Cancel remaining", "btn", () => queueAction("cancel-pending"));
     const deleteUploadedBtn = btn("Delete local copies", "btn", deleteUploaded);
     const destinationScope = h("span", { class: "auto-import-meta", role: "status" });
+    const storageDetails = h("div", { class: "auto-import-storage-details", hidden: true });
+    const storageBtn = btn("Review space", "btn", async () => {
+      storageBtn.disabled = true;
+      try {
+        const data = await api("/api/auto-import/storage");
+        const categories = data.categories || {};
+        storageDetails.hidden = false;
+        storageDetails.replaceChildren(
+          h("strong", { text: `On this PC · ${fmtSize(data.free || 0)} free` }),
+          h("span", { text: `Inbox ${fmtSize(categories.inbox || 0)} · staging ${fmtSize(categories.staging || 0)} · working ${fmtSize(categories.working || 0)}` }),
+          h("span", { text: `Partial ${fmtSize(categories.partial || 0)} · stream ${fmtSize(categories.stream_cache || 0)} · playback ${fmtSize(categories.playback_cache || 0)}` }),
+          h("span", { text: `Protected pending ${fmtSize(categories.protected_pending || 0)}` })
+        );
+      } catch (error) { setMessage(error.message, true); }
+      finally { storageBtn.disabled = false; }
+    });
+    const browserSection = h("section", { class: "auto-import-tab-panel", "data-auto-tab": "browser" },
+      h("div", { class: "auto-import-card-title" }, h("strong", { text: "Browser · Automatic" }),
+        browserStatus),
+      h("p", { class: "modal-note", text: "Completed approved browser downloads are uploaded automatically to the selected vault and folder. The browser is scoped to this unlocked vault." }),
+      h("div", { class: "auto-import-actions" }, browserBtn));
+    const windowsSection = h("section", { class: "auto-import-tab-panel", "data-auto-tab": "windows", hidden: true },
+      h("div", { class: "auto-import-card-title" }, h("strong", { text: "Windows Downloads · Choose files" }),
+        h("span", { class: "auto-import-meta", text: "Explicit scan and deletion consent" })),
+      field("Local inbox folder (paste the full path)", local),
+      h("div", { class: "auto-import-actions" }, hours, scanBtn),
+      h("div", { class: "auto-import-actions" }, selectAll, clear, summary),
+      deleteAfterLabel, results,
+      h("h3", { text: "Already uploaded" }), alreadyResults,
+      h("div", { class: "auto-import-actions" }, deleteUploadedBtn),
+      h("label", { class: "auto-import-confirm" }, authorized, " I have permission to store the selected files in this vault."),
+      h("div", { class: "auto-import-actions" }, startBtn, message),
+      h("div", { class: "auto-import-queue-head" }, h("strong", { text: "Import queue" }), resumeBtn, cancelBtn),
+      queue);
+    const tabButtons = h("div", { class: "auto-import-tabs", role: "tablist" },
+      btn("Browser · Automatic", "btn active", () => selectTab("browser")),
+      btn("Windows Downloads · Choose files", "btn", () => selectTab("windows")));
     const refreshDestinationScope = () => {
       const folder = destination.input.value.trim() || "(choose or enter a folder)";
       destinationScope.textContent = `Destination: ${initial.vault_title} / ${folder}`;
     };
     destination.input.addEventListener("input", refreshDestinationScope);
+    let activeTab = "browser";
+    function selectTab(tab) {
+      activeTab = tab;
+      browserSection.hidden = tab !== "browser";
+      windowsSection.hidden = tab !== "windows";
+      tabButtons.querySelectorAll("button").forEach(button => button.classList.toggle("active", button.textContent.toLowerCase().startsWith(tab)));
+      updateControls();
+    }
     const panel = h("div", { class: "auto-import-panel" },
-      notice, downloadStatus,
-      h("div", { class: "auto-import-actions" }, browserBtn),
+      notice, downloadStatus, tabButtons,
       h("div", { class: "auto-import-scope" }, h("strong", { text: initial.vault_title }), destinationScope),
-      field("Local inbox folder (paste the full path)", local),
-      h("div", { class: "auto-import-actions" }, hours, scanBtn),
-      h("div", { class: "auto-import-actions" }, selectAll, clear, summary),
-      deleteAfterLabel,
-      results,
-      h("h3", { text: "Already uploaded" }), alreadyResults,
-      h("div", { class: "auto-import-actions" }, deleteUploadedBtn),
       destination.node,
-      h("label", { class: "auto-import-confirm" }, authorized, " I have permission to store the selected files in this vault."),
-      h("div", { class: "auto-import-actions" }, startBtn, message),
-      h("div", { class: "auto-import-queue-head" }, h("strong", { text: "Import queue" }), resumeBtn, cancelBtn),
-      queue,
+      browserSection, windowsSection,
+      h("div", { class: "auto-import-storage" }, storageBtn, storageDetails),
       h("p", { class: "modal-note", text: "Uploads run in the background while Explorer stays open. Use Transfers to cancel an active upload. Jobs requiring review are not retried automatically." })
     );
 
@@ -139,7 +178,7 @@
       const count = selected.size;
       const bytes = candidates.filter(item => selected.has(item.id)).reduce((sum, item) => sum + item.size, 0);
       if (scanId) summary.textContent = `${count} selected · ${fmtSize(bytes)}`;
-      browserBtn.disabled = busy || scopeChanged;
+       browserBtn.disabled = busy || scopeChanged || activeTab !== "browser";
       scanBtn.disabled = busy || scopeChanged;
       selectAll.disabled = busy || !candidates.length || scopeChanged;
       clear.disabled = busy || !count;
@@ -332,8 +371,10 @@
             job.error ? h("span", { class: "auto-import-job-error", text: job.error }) : null),
           h("span", { class: "auto-import-state", text: job.state.replaceAll('_', ' ') + progress })));
       }
-      resumeBtn.disabled = scopeChanged || batchRunning || !jobs.some(job => job.state === "paused");
-      cancelBtn.disabled = scopeChanged || !jobs.some(job => ["queued", "paused"].includes(job.state));
+      resumeBtn.disabled = scopeChanged || batchRunning
+        || !jobs.some(job => ["paused", "low_disk"].includes(job.state));
+      cancelBtn.disabled = scopeChanged
+        || !jobs.some(job => ["queued", "paused", "low_disk"].includes(job.state));
       updateControls();
     }
 
@@ -352,6 +393,11 @@
           return;
         }
         const activeDownloads = (data.inbox_activity || []).filter(item => item.state !== "ready");
+        browserStatus.textContent = data.browser_monitor_error
+          ? `Monitor issue · ${data.browser_monitor_error}`
+          : (data.browser_folder || destination.input.value.trim()
+            ? `Monitor ready · ${data.browser_folder || destination.input.value.trim()}`
+            : "Monitor not started");
         downloadStatus.textContent = activeDownloads.map(item => {
           const total = Number(item.total || 0);
           const received = Number(item.received || 0);

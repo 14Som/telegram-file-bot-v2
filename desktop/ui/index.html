@@ -302,6 +302,7 @@
             <button class="transfers-toggle" id="transferToggle" type="button" aria-expanded="true" title="Collapse transfers">
               <span class="transfers-title" id="transferTitle">Transfers</span>
               <span class="transfers-summary" id="transferSummary"></span>
+              <span class="transfer-progress-ring" id="transferProgressRing" aria-label="Active transfers" hidden></span>
               <span class="transfers-chev" id="transferChev"></span>
             </button>
             <button class="icon-btn small" id="transferClose" title="Hide transfers" aria-label="Hide transfers"></button>
@@ -321,14 +322,14 @@
         </section>
         <section class="transfer-center" id="transferCenter" hidden aria-label="Transfer center">
           <div class="transfer-center-head">
-            <div><h2>Transfer center</h2><p>Monitor every upload and download without leaving your library.</p></div>
+            <div><span class="eyebrow">ACTIVITY</span><h2>Transfer center</h2><p id="transferCenterVault">Current vault · live activity</p></div>
             <button class="icon-btn" id="transferCenterClose" type="button" title="Close transfer center" aria-label="Close transfer center">×</button>
           </div>
           <div class="transfer-center-summary" id="transferCenterSummary"></div>
           <div class="transfer-center-tools">
             <input id="transferCenterSearch" type="search" placeholder="Search transfers" aria-label="Search transfers">
             <select id="transferCenterFilter" aria-label="Filter transfers">
-              <option value="all">All transfers</option><option value="active">Active</option><option value="paused">Paused</option><option value="completed">Completed</option><option value="failed">Failed</option><option value="cancelled">Cancelled</option>
+              <option value="all">All transfers</option><option value="active">Active</option><option value="paused">Paused</option><option value="review">Needs review</option><option value="completed">Completed</option><option value="failed">Failed</option><option value="cancelled">Cancelled</option>
             </select>
           </div>
           <div class="transfer-center-list" id="transferCenterList"></div>

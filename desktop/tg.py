@@ -1934,6 +1934,33 @@ class TelegramService:
         return {int(message.id) for message in found or []
                 if message is not None and not isinstance(message, types.MessageEmpty)}
 
+    async def verify_documents(self, chat_id: int, message_ids: List[int]) -> List[Dict[str, int]]:
+        """Return the current document identity and byte size for each message.
+
+        Message existence is insufficient for import cleanup: Telegram permits
+        media to be edited while retaining the message ID.
+        """
+        client = self._require_ready()
+        entity = self._entity
+        if entity is None or int(entity.id) != int(chat_id):
+            raise TGError("Vault changed. Run the check again.")
+        try:
+            found = await client.get_messages(entity, ids=message_ids)
+        except Exception as exc:
+            raise TGError(friendly_error(exc)) from exc
+        result = []
+        for message in found or []:
+            if message is None or isinstance(message, types.MessageEmpty):
+                continue
+            document = getattr(message, "document", None)
+            doc_id = getattr(document, "id", None)
+            size = getattr(document, "size", None)
+            if doc_id is None or size is None:
+                continue
+            result.append({"message_id": int(message.id), "doc_id": int(doc_id),
+                           "size": int(size)})
+        return result
+
     # ----------------------------------------------------------------- upload
     def new_transfer(self, name: str, size: int, client: str = "") -> str:
         transfer_id = f"t{int(time.time() * 1000)}-{len(self.transfers)}"

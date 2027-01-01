@@ -1419,20 +1419,37 @@ a { color: var(--accent); }
 .media-subnav button { border: 1px solid var(--border); color: var(--muted); background: var(--panel); border-radius: 999px; padding: 7px 11px; font: inherit; font-size: 11px; white-space: nowrap; cursor: pointer; }
 .media-subnav button:hover, .media-subnav button.active { color: var(--text); border-color: color-mix(in srgb, var(--accent) 65%, var(--border)); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
 .media-subnav button span { color: var(--faint); margin-left: 4px; }
-.transfer-center { position: absolute; inset: 0; z-index: 18; display: flex; flex-direction: column; padding: 28px clamp(20px, 4vw, 54px); overflow: auto; background: color-mix(in srgb, var(--bg) 92%, var(--panel)); backdrop-filter: blur(18px); }
-.transfer-center-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; max-width: 980px; width: 100%; margin: 0 auto 22px; }
+.transfer-center { position: absolute; inset: 0; z-index: 18; display: flex; flex-direction: column; padding: 22px clamp(20px, 4vw, 54px); overflow: auto; background: color-mix(in srgb, var(--bg) 92%, var(--panel)); backdrop-filter: blur(18px); }
+.transfer-center-head { display: flex; justify-content: space-between; align-items: center; gap: 20px; max-width: 1180px; width: 100%; margin: 0 auto 16px; }
 .transfer-center-head h2 { margin: 4px 0 4px; font-size: 27px; letter-spacing: -.04em; }
 .transfer-center-head p { color: var(--muted); margin: 0; font-size: 12px; }
 .eyebrow { color: var(--accent); font-size: 9px; font-weight: 800; letter-spacing: .15em; }
-.transfer-center-summary, .transfer-center-tools, .transfer-center-list { max-width: 980px; width: 100%; margin-left: auto; margin-right: auto; }
-.transfer-center-summary { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 15px; }
+.transfer-center-summary, .transfer-center-tools, .transfer-center-list { max-width: 1180px; width: 100%; margin-left: auto; margin-right: auto; }
+.transfer-center-summary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 15px; }
 .transfer-stat { border: 1px solid var(--border); background: color-mix(in srgb, var(--panel) 76%, transparent); border-radius: 14px; padding: 13px 15px; box-shadow: inset 0 1px 0 var(--glass-highlight); }
 .transfer-stat strong { display: block; font-size: 22px; line-height: 1; }.transfer-stat span { color: var(--muted); font-size: 10px; }.transfer-stat.teal strong { color: #3bc4ae; }.transfer-stat.amber strong { color: #d9a12b; }.transfer-stat.green strong { color: #4abf68; }.transfer-stat.red strong { color: var(--danger); }
 .transfer-center-tools { display: flex; gap: 8px; margin-bottom: 10px; }.transfer-center-tools input { flex: 1; min-width: 0; }.transfer-center-tools input, .transfer-center-tools select { border: 1px solid var(--border); border-radius: 9px; background: var(--panel); color: var(--text); padding: 9px 11px; font: inherit; font-size: 12px; }
 .transfer-center-list { display: grid; gap: 8px; padding-bottom: 28px; }.transfer-center-row { border: 1px solid var(--border); border-radius: 13px; padding: 13px 15px; background: color-mix(in srgb, var(--panel) 82%, transparent); }.transfer-center-row-head, .transfer-center-row-foot { display: flex; align-items: center; gap: 10px; }.transfer-center-row-head strong { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }.transfer-center-state { color: var(--faint); font-size: 10px; text-transform: capitalize; }.transfer-center-row-foot { justify-content: space-between; margin-top: 6px; color: var(--faint); font-size: 10px; }.transfer-center-actions { display: inline-flex; gap: 11px; }.transfer-center-empty { display: grid; place-items: center; gap: 5px; min-height: 180px; color: var(--faint); }.transfer-center-empty strong { color: var(--text); font-size: 14px; }
+@media (max-width: 900px) { .transfer-center-summary { grid-template-columns: repeat(3, 1fr); } }
 @media (max-width: 700px) { .transfer-center-summary { grid-template-columns: repeat(2, 1fr); }.transfer-center { padding: 20px 14px; }.media-subnav-title { min-width: 130px; } }
+@media (prefers-reduced-motion: reduce) { .transfer-center *, .transfer-center *::before, .transfer-center *::after { transition: none !important; animation: none !important; } }
 
 .upload-split { position: relative; display: flex; align-items: stretch; }
+.transfer-center-state { text-transform: none; border: 1px solid var(--border); border-radius: 999px; padding: 3px 8px; white-space: nowrap; }
+.transfer-center-storage { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; max-width: 1180px; width: 100%; margin: 0 auto 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 14px; background: color-mix(in srgb, var(--panel) 82%, transparent); color: var(--muted); font-size: 11px; }
+.transfer-center-storage strong { color: var(--text); }
+.transfer-progress-ring { width: 14px; height: 14px; flex: 0 0 14px; border: 2px solid color-mix(in srgb, var(--accent) 24%, transparent); border-top-color: var(--accent); border-radius: 50%; animation: transfer-ring .9s linear infinite; }
+.transfer-progress-ring.inline { display: inline-block; width: 11px; height: 11px; flex-basis: 11px; border-width: 1.5px; }
+#transferCenterStorageAction { margin-left: auto; }
+@keyframes transfer-ring { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .transfer-progress-ring { animation: none; } }
+body:has(#transferCenter:not([hidden])) .preview { display: none; }
+body:has(#transferCenter:not([hidden])) .shell { grid-template-columns: 250px minmax(0, 1fr); }
+.transfer-center-row.verifying .transfer-center-state, .transfer-center-row.needs_review .transfer-center-state { color: #d9a12b; }
+.transfer-center-row.failed .transfer-center-state, .transfer-center-row.low_disk .transfer-center-state { color: var(--danger); }
+.transfer-center-row.done .transfer-center-state, .transfer-center-row.kept .transfer-center-state { color: #4abf68; }
+.transfer-center-details { display: grid; gap: 4px; margin-top: 9px; padding: 9px 11px; border-left: 2px solid var(--accent); color: var(--muted); font-size: 11px; line-height: 1.4; background: color-mix(in srgb, var(--panel) 70%, transparent); }
+.transfer-center-state { color: var(--text); font-weight: 600; }
 .upload-main { border-radius: 6px 0 0 6px; }
 .upload-caret {
   padding: 0 7px;

@@ -92,7 +92,7 @@ log = logging.getLogger("tfe.server")
 
 QUIT = threading.Event()
 COOKIE = "tfe_session"
-APP_VERSION = "2.6.59"
+APP_VERSION = "2.6.60"
 # The Android build extracts the interface next to its writable data and runs
 # the same server there; the desktop EXE keeps using the bundled copy.
 UI_DIR = Path(
@@ -503,6 +503,12 @@ def _spawn(state: Any, coro: Any) -> asyncio.Task:
     state.tasks.add(task)
     task.add_done_callback(state.tasks.discard)
     return task
+
+
+def _resume_auto_import(state: Any) -> None:
+    callback = getattr(state, "auto_import_resume_callback", None)
+    if callback is not None and not state.locked:
+        callback(state)
 
 
 def _host_allowed(host: str) -> bool:
@@ -1007,6 +1013,7 @@ async def lifespan(app: FastAPI):
         _spawn(state, _restore_in_background(state))
     info = state.service.status()
     if info["authorized"] and info.get("vault"):
+        _resume_auto_import(state)
         # Snapshot zips uploaded since the last sync are indexed on boot; hide
         # them right away instead of leaving them visible until the next sync.
         _spawn(state, _hide_snapshots_quietly(state))
@@ -1216,6 +1223,7 @@ async def unlock(body: PinBody, request: Request):
         thumbcrypt.unlock("")
         _start_thumb_warm(state)
         _spawn(state, _migrate_previews())
+        _resume_auto_import(state)
         return {"unlocked": True}
     if not applock.verify(body.pin or ""):
         await asyncio.sleep(1.2)
@@ -1225,6 +1233,7 @@ async def unlock(body: PinBody, request: Request):
     thumbcrypt.unlock(body.pin or "")
     _start_thumb_warm(state)
     _spawn(state, _migrate_previews())
+    _resume_auto_import(state)
     return {"unlocked": True}
 
 
@@ -1234,6 +1243,7 @@ async def lock_now(request: Request):
     if not applock.has_pin():
         raise TGError("Set a PIN first (Settings → Security).")
     state.locked = True
+    state.auto_import_scope_activation = None
     state.pane_authorized = set()
     state.session_pin = ""
     thumbcrypt.lock()
@@ -1243,20 +1253,54 @@ async def lock_now(request: Request):
 
 
 # ------------------------------------------------------------------- cache
-CACHE_DIRS = ("stream", "thumbpicks", "inspect", "external", "reupload", "merge", "uploads", "docpdf")
+CACHE_DIRS = ("stream", "thumbpicks", "inspect", "external", "reupload", "merge", "docpdf")
 REGENERATED_THUMB_DIRS = ("storyboards", "movies")
 
 
 def _sweep_cache_dir(root: Path, totals: Dict[str, int]) -> None:
     if not root.is_dir():
         return
+    try:
+        root_stat = root.lstat()
+        if root.is_symlink() or getattr(root_stat, "st_file_attributes", 0) & 0x400:
+            totals["skipped"] += 1
+            return
+    except OSError:
+        totals["skipped"] += 1
+        return
     dirs: List[Path] = []
     for path in root.rglob("*"):
+        try:
+            parent = path.parent
+            unsafe_parent = False
+            while parent != root:
+                parent_info = parent.lstat()
+                if parent.is_symlink() or getattr(parent_info, "st_file_attributes", 0) & 0x400:
+                    unsafe_parent = True
+                    break
+                parent = parent.parent
+            if unsafe_parent:
+                totals["skipped"] += 1
+                continue
+        except OSError:
+            totals["skipped"] += 1
+            continue
         if path.is_dir():
+            try:
+                info = path.lstat()
+                if path.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+                    totals["skipped"] += 1
+                    continue
+            except OSError:
+                totals["skipped"] += 1
             dirs.append(path)
             continue
         try:
-            size = path.stat().st_size
+            info = path.lstat()
+            if path.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400 or info.st_nlink != 1:
+                totals["skipped"] += 1
+                continue
+            size = info.st_size
             path.unlink()
         except OSError:
             totals["skipped"] += 1
@@ -1274,13 +1318,39 @@ def _sweep_cache_dir(root: Path, totals: Dict[str, int]) -> None:
         pass
 
 
+def _safe_cache_root(root: Path) -> bool:
+    """Reject a cache root whose path or ancestors are redirected."""
+    try:
+        current = root.absolute()
+        while True:
+            info = current.lstat()
+            if current.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+                return False
+            if current.parent == current:
+                return True
+            current = current.parent
+    except OSError:
+        return False
+
+
 def _clear_cache_files() -> Dict[str, int]:
     """Delete regenerable local data; picked covers and star art stay."""
     totals = {"freed": 0, "removed": 0, "skipped": 0}
     for name in CACHE_DIRS:
-        _sweep_cache_dir(appconfig.CACHE_DIR / name, totals)
+        root = appconfig.CACHE_DIR / name
+        if _safe_cache_root(root):
+            _sweep_cache_dir(root, totals)
+        elif root.exists():
+            totals["skipped"] += 1
     for name in REGENERATED_THUMB_DIRS:
-        _sweep_cache_dir(appconfig.THUMB_DIR / name, totals)
+        root = appconfig.THUMB_DIR / name
+        if _safe_cache_root(root):
+            _sweep_cache_dir(root, totals)
+        elif root.exists():
+            totals["skipped"] += 1
+    if not _safe_cache_root(appconfig.THUMB_DIR):
+        totals["skipped"] += 1
+        return totals
     for pattern in ("*.thumb", "*.tmp"):
         for path in appconfig.THUMB_DIR.glob(pattern):
             try:
@@ -1299,6 +1369,14 @@ def _transfers_busy(state: Any) -> bool:
         return True
     for transfer in state.service.transfers.values():
         if str(transfer.get("state") or "") in ACTIVE_TRANSFER_STATES:
+            return True
+    for builder in getattr(streamcache, "_builders", {}).values():
+        task = builder.get("task") if isinstance(builder, dict) else None
+        if task is not None and not task.done():
+            return True
+    for lock in list(getattr(streamcache, "_locks", {}).values()) + list(
+            getattr(streamcache, "_slice_locks", {}).values()):
+        if lock.locked():
             return True
     return False
 
@@ -2120,6 +2198,10 @@ async def list_vaults(request: Request, refresh: bool = False):
 
 
 async def _after_vault_change(state: Any) -> Dict[str, Any]:
+    state.auto_import_scope_activation = None
+    recovery = getattr(state, "auto_import_recovery", None)
+    if recovery is not None and not recovery.done():
+        recovery.cancel()
     chat_id = _chat_id(state)
     if chat_id is not None:
         await run_in_threadpool(state.catalog.adopt_unscoped_folders, chat_id)
@@ -2131,6 +2213,7 @@ async def _after_vault_change(state: Any) -> Dict[str, Any]:
     _start_thumb_warm(state)
     await asyncio.sleep(0)
     info = state.service.status()
+    _resume_auto_import(state)
     return {
         "vault": info.get("vault"),
         "vaults": info.get("vaults"),

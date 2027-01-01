@@ -325,6 +325,11 @@ const S = {
   localUpload: null,
   seenTransfers: new Set(),
   autoSaved: new Set(),
+  autoImportJobs: [],
+  autoImportScope: null,
+  transferCenterTimer: null,
+  transferCenterRequest: 0,
+  transferCenterDetails: new Set(),
   refreshTimer: null,
   previewToken: 0,
   previewCollapsed: SAVED_PREFS.preview === "hidden",
@@ -596,6 +601,7 @@ async function periodicStatus() {
     S.status = await api("/api/status");
     updateChrome();
     if (S.status.locked) {
+      closeTransferCenter();
       if ($("lockOverlay").hidden) showLock();
       return;
     }
@@ -931,7 +937,7 @@ async function loadVaults(refresh) {
 
 function resetVaultView() {
   closeViewer();
-  $("transferCenter").hidden = true;
+  closeTransferCenter();
   closeTwoPaneExplorer(false);
   TWO_PANE = null;
   S.mediaKind = "";
@@ -1357,6 +1363,7 @@ function restoreLockView() {
 }
 
 function showLock() {
+  closeTransferCenter();
   closeTwoPaneExplorer(false);
   TWO_PANE = null;
   restoreLockView();
@@ -3534,6 +3541,7 @@ function setScope(scope, pushHistory) {
   void previous;
 }
 function navigateScope(scope) {
+  closeTransferCenter();
   setScope(scope, true);
 }
 function goBack() {
@@ -9163,6 +9171,8 @@ function renderTransfers() {
   $("transferSummary").textContent = active
     ? `${active} active${paused ? ` · ${paused} paused` : ""}`
     : (paused ? `${paused} paused` : "");
+  const ring = $("transferProgressRing");
+  if (ring) ring.hidden = !active && !S.localUpload;
   if (!S.localUpload && !S.transfers.length) bar.hidden = true;
   syncTransferHeight();
   $("countTransfers").textContent = active ? String(active) : "";
@@ -9540,17 +9550,77 @@ async function transferExplorerSelection(workspace, pane, operation, confirmed =
 }
 
 function transferCenterBucket(state) {
-  if (transferActive(state)) return "active";
+  if (transferActive(state) || ["staging", "preparing", "verifying"].includes(state)) return "active";
   if (state === "paused") return "paused";
-  if (state === "error") return "failed";
+  if (state === "needs_review" || state === "verifying" || state === "unknown") return "review";
+  if (state === "error" || state === "failed") return "failed";
   if (state === "cancelled") return "cancelled";
-  return "completed";
+  if (state === "done" || state === "ready" || state === "kept"
+      || state === "prior" || state === "duplicate") return "completed";
+  return "review";
+}
+function autoImportPresentation(job) {
+  const cleanup = job.cleanup_state;
+  if (job.state === "queued") return { key: "queued", label: "Queued" };
+  if (job.state === "staging" || job.state === "preparing") return { key: "staging", label: "Preparing" };
+  if (job.state === "uploading") return { key: "uploading", label: "Uploading" };
+  if (job.state === "duplicate")
+    return cleanup === "removed"
+      ? { key: "duplicate", label: "Duplicate verified" }
+      : { key: "needs_review", label: "Duplicate · retained" };
+  if (job.state === "failed") return { key: "failed", label: "Failed" };
+  if (job.state === "low_disk") return { key: "low_disk", label: "Low disk" };
+  if (job.state === "done" && cleanup === "removed")
+    return { key: "done", label: "Verified · Local copy removed" };
+  if (job.state === "done" && cleanup === "reconciled")
+    return { key: "done", label: "Reconciled" };
+  if (job.state === "done" && job.delete_after_upload && cleanup !== "removed")
+    return { key: "needs_review", label: "Needs review" };
+  if (job.state === "done" && !job.delete_after_upload && cleanup === "not_requested")
+    return { key: "kept", label: "Uploaded · Kept by choice" };
+  if (job.state === "done" && job.verification_state === "verified" && cleanup === "not_requested")
+    return { key: "kept", label: "Verified · Kept by choice" };
+  if (job.state === "done" && job.receipt)
+    return { key: "prior", label: "Prior upload" };
+  if (job.state === "verifying") return { key: "verifying", label: "Verifying" };
+  if (job.state === "needs_review") return { key: "needs_review", label: "Needs review" };
+  if (job.state === "low_disk") return { key: "low_disk", label: "Low disk" };
+  if (job.state === "failed") return { key: "failed", label: "Failed" };
+  if (job.state === "paused") return { key: "paused", label: "Paused" };
+  if (job.state === "cancelled") return { key: "cancelled", label: "Cancelled" };
+  return { key: "unknown", label: "Unknown" };
+}
+function clearTransferCenterData() {
+  S.autoImportJobs = [];
+  S.autoImportScope = null;
+  if (S.transferCenterTimer) clearInterval(S.transferCenterTimer);
+  S.transferCenterTimer = null;
+}
+async function refreshTransferCenter() {
+  if (S.transferCenterRefreshing || $("transferCenter")?.hidden) return;
+  S.transferCenterRefreshing = true;
+  const token = ++S.transferCenterRequest;
+  try {
+    const data = await api("/api/auto-import/status");
+    if (token !== S.transferCenterRequest || $("transferCenter")?.hidden) return;
+    if (S.autoImportScope && (data.owner !== S.autoImportScope.owner || data.vault !== S.autoImportScope.vault)) {
+      closeTransferCenter();
+      return;
+    }
+    S.autoImportJobs = data.jobs || [];
+    S.autoImportScope = data;
+    renderTransferCenter();
+  } catch (_) { /* ordinary transfer center remains usable if importer is unavailable */ }
+  finally { S.transferCenterRefreshing = false; }
 }
 function openTransferCenter() {
   closeTwoPaneExplorer(false);
   const center = $("transferCenter");
   if (!center) return;
   center.hidden = false;
+  refreshTransferCenter();
+  if (S.transferCenterTimer) clearInterval(S.transferCenterTimer);
+  S.transferCenterTimer = setInterval(refreshTransferCenter, 1400);
   renderTransferCenter();
   renderSidebar();
   const search = $("transferCenterSearch");
@@ -9560,6 +9630,13 @@ function closeTransferCenter() {
   const center = $("transferCenter");
   if (!center) return;
   center.hidden = true;
+  $("transferCenterStoragePanel")?.remove();
+  $("transferCenterSearch").value = "";
+  S.transferCenterQuery = "";
+  S.transferCenterDetails.clear();
+  $("transferCenterList")?.replaceChildren();
+  ++S.transferCenterRequest;
+  clearTransferCenterData();
   renderSidebar();
 }
 function renderTransferCenter() {
@@ -9569,7 +9646,93 @@ function renderTransferCenter() {
   const focused = list.contains(document.activeElement) ? document.activeElement : null;
   const focusId = focused?.closest("[data-transfer-id]")?.dataset.transferId;
   const focusLabel = focused?.textContent;
-  const entries = S.transfers.slice();
+  const standard = S.transfers.slice();
+  const vaultLabel = $("transferCenterVault");
+  if (vaultLabel) vaultLabel.textContent = S.autoImportScope?.vault_title
+    ? `${S.autoImportScope.vault_title} · live activity`
+    : "Current vault · live activity";
+  const head = center.querySelector(".transfer-center-head");
+  if (head && !$("transferCenterStorageAction")) {
+    const action = h("button", { id: "transferCenterStorageAction", class: "btn", type: "button",
+      text: "On this PC" });
+    action.addEventListener("click", async () => {
+      let panel = $("transferCenterStoragePanel");
+      if (panel) { panel.hidden = !panel.hidden; return; }
+      panel = h("section", { id: "transferCenterStoragePanel", class: "transfer-center-storage", "aria-live": "polite" },
+        h("strong", { text: "On this PC" }), h("span", { text: "Loading storage breakdown…" }));
+      center.insertBefore(panel, $("transferCenterTools") || $("transferCenterList"));
+      try {
+        const data = await api("/api/auto-import/storage");
+        if (!panel.isConnected) return;
+        const c = data.categories || {};
+        panel.replaceChildren(
+          h("strong", { text: `On this PC · ${fmtSize(data.free || 0)} free` }),
+          h("span", { text: `Inbox ${fmtSize(c.inbox || 0)} · staging ${fmtSize(c.staging || 0)} · working ${fmtSize(c.working || 0)} · partial ${fmtSize(c.partial || 0)}` }),
+          h("span", { text: `Stream ${fmtSize(c.stream_cache || 0)} · playback ${fmtSize(c.playback_cache || 0)} · protected ${fmtSize(c.protected_pending || 0)}` }),
+          h("button", { class: "btn", type: "button", text: "Clear idle cache" })
+        );
+        panel.querySelector("button").addEventListener("click", async (event) => {
+          const clearButton = event.currentTarget;
+          if (S.autoImportScope?.running || S.transfers.some(entry => transferActive(entry.state))) {
+            toast("Wait until active transfers and playback are idle.", "error"); return;
+          }
+          if (!window.confirm("Clear only idle Explorer cache files? Active imports and playback remain protected.")) return;
+          clearButton.disabled = true;
+          try {
+            const result = await api("/api/cache/clear", { method: "POST", body: {} });
+            const fresh = await api("/api/auto-import/storage");
+            const c = fresh.categories || {};
+            panel.querySelector("strong").textContent = `On this PC · ${fmtSize(fresh.free || 0)} free`;
+            const lines = panel.querySelectorAll("span");
+            if (lines[0]) lines[0].textContent = `Inbox ${fmtSize(c.inbox || 0)} · staging ${fmtSize(c.staging || 0)} · working ${fmtSize(c.working || 0)} · partial ${fmtSize(c.partial || 0)}`;
+            if (lines[1]) lines[1].textContent = `Stream ${fmtSize(c.stream_cache || 0)} · playback ${fmtSize(c.playback_cache || 0)} · protected ${fmtSize(c.protected_pending || 0)}`;
+            clearButton.textContent = `Cleared ${result.removed || 0} · ${fmtSize(result.freed || 0)} · skipped ${result.skipped || 0}`;
+            clearButton.disabled = false;
+            await refreshTransferCenter();
+          } catch (error) { toast(error.message, "error"); clearButton.disabled = false; }
+        });
+      } catch (error) { panel.replaceChildren(h("span", { text: error.message })); }
+    });
+    head.insertBefore(action, $("transferCenterClose"));
+  }
+  const byTransfer = new Map(standard.map(entry => [String(entry.id), entry]));
+  const entries = [];
+  const seen = new Set();
+  for (const job of (S.autoImportJobs || [])) {
+    const key = String(job.browser_id || job.transfer_id || `job:${job.id}`);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const transfer = job.transfer_id ? byTransfer.get(String(job.transfer_id)) : null;
+    const presentation = autoImportPresentation(job);
+    const state = presentation.key;
+    const completed = ["done", "kept", "prior", "duplicate"].includes(state);
+    entries.push({
+      id: `job:${job.id}`, jobId: job.id, browserId: job.browser_id,
+      transferId: job.transfer_id, name: job.name, folder: job.folder,
+      size: job.size, sent: transfer?.sent ?? job.sent ?? (completed ? job.size : 0),
+      speed: transfer?.speed ?? job.speed ?? 0, state,
+      error: job.error || job.reason, canRecheck: Boolean(job.can_recheck),
+      label: presentation.label, kind: "auto", vault: S.autoImportScope?.vault_title,
+      created: job.created, job
+    });
+  }
+  for (const activity of (S.autoImportScope?.inbox_activity || [])) {
+    if (!activity.id || entries.some(entry => String(entry.browserId) === String(activity.id))) continue;
+    const total = Number(activity.total || activity.size || 0);
+    const sent = Number(activity.received || 0);
+    entries.push({
+      id: `inbox:${activity.id}`, browserId: activity.id, name: activity.name || "Browser download",
+      folder: S.autoImportScope?.browser_folder || "", size: total, sent,
+      state: activity.state === "downloading" ? "downloading" : "unknown",
+      label: activity.state === "downloading" ? "Downloading" : "Unknown",
+       speed: activity.speed, kind: "auto", vault: S.autoImportScope?.vault_title,
+       created: activity.created
+    });
+  }
+  for (const transfer of standard) {
+    if (!transfer.id || entries.some(entry => String(entry.transferId) === String(transfer.id))) continue;
+    entries.push(transfer);
+  }
   if (S.localUpload) entries.unshift({
     id: "local-upload", name: S.localUpload.name, state: "uploading",
     sent: S.localUpload.sent, size: S.localUpload.size, kind: "upload"
@@ -9580,10 +9743,12 @@ function renderTransferCenter() {
     return (S.transferCenterFilter === "all" || bucket === S.transferCenterFilter)
       && (!query || String(entry.name || "").toLowerCase().includes(query));
   });
-  const counts = { active: 0, paused: 0, completed: 0, failed: 0, cancelled: 0 };
+  const counts = { active: 0, paused: 0, completed: 0, failed: 0, cancelled: 0, review: 0, kept: 0, unknown: 0 };
   entries.forEach((entry) => { counts[transferCenterBucket(entry.state)] += 1; });
+  const progressRing = $("transferProgressRing");
+  if (progressRing) progressRing.hidden = counts.active < 1;
   $("transferCenterSummary").replaceChildren(
-    ...[["active", "Active", "teal"], ["paused", "Paused", "amber"], ["completed", "Completed", "green"], ["failed", "Failed", "red"]]
+    ...[["active", "Active", "teal"], ["paused", "Paused", "amber"], ["review", "Needs review", "amber"], ["completed", "Completed", "green"], ["failed", "Failed", "red"]]
       .map(([key, label, tone]) => h("div", { class: `transfer-stat ${tone}` },
         h("strong", { text: String(counts[key]) }), h("span", { text: label })))
   );
@@ -9599,6 +9764,19 @@ function renderTransferCenter() {
     const state = transfer.state;
     const actions = h("div", { class: "transfer-center-actions" });
     const download = transfer.kind === "download";
+    if (transfer.kind === "auto" && transfer.canRecheck && S.autoImportScope) {
+      const button = h("button", { class: "link-btn", type: "button", text: "Check again" });
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          await api("/api/auto-import/recheck", { method: "POST", body: {
+            owner: S.autoImportScope.owner, vault: S.autoImportScope.vault, job_id: transfer.jobId
+          }});
+          await refreshTransferCenter();
+        } catch (error) { toast(error.message, "error"); button.disabled = false; }
+      };
+      actions.append(button);
+    }
     if (transfer.id !== "local-upload" && download && (state === "downloading" || state === "queued")) {
       const button = h("button", { class: "link-btn", type: "button", text: "Pause" });
       button.onclick = () => pauseTransfer(transfer.id); actions.append(button);
@@ -9609,7 +9787,7 @@ function renderTransferCenter() {
     if (transfer.id === "local-upload") {
       const button = h("button", { class: "link-btn", type: "button", text: "Cancel" });
       button.onclick = cancelLocalUpload; actions.append(button);
-    } else if (transferActive(state) || state === "paused") {
+    } else if (transfer.kind !== "auto" && (transferActive(state) || state === "paused")) {
       const button = h("button", { class: "link-btn", type: "button", text: "Cancel" });
       button.onclick = () => cancelTransfer(transfer.id); actions.append(button);
     } else if (state === "done" && download) {
@@ -9619,13 +9797,51 @@ function renderTransferCenter() {
       const button = h("button", { class: "link-btn", type: "button", text: "Save file" });
       button.onclick = () => saveMergedFile(transfer.result_url); actions.append(button);
     }
+    if (transfer.kind === "auto" && transfer.job) {
+      const details = h("button", { class: "link-btn", type: "button", text: "Details",
+        "aria-expanded": S.transferCenterDetails.has(transfer.id) ? "true" : "false" });
+      details.onclick = () => {
+        if (S.transferCenterDetails.has(transfer.id)) S.transferCenterDetails.delete(transfer.id);
+        else S.transferCenterDetails.add(transfer.id);
+        renderTransferCenter();
+      };
+      actions.append(details);
+      if (["done", "kept", "prior", "duplicate"].includes(state)) {
+        const reveal = h("button", { class: "link-btn", type: "button", text: "Show in library" });
+        reveal.onclick = () => {
+          const currentVault = String(S.status?.vault?.channel_id ?? S.status?.vault?.id ?? "");
+          if (S.autoImportScope?.vault !== currentVault) {
+            toast("This transfer belongs to another vault.", "error"); return;
+          }
+          closeTransferCenter();
+          revealLibraryItem({ folder: transfer.folder, name: transfer.name });
+        };
+        actions.append(reveal);
+      }
+    }
+    const displayState = transfer.kind === "auto" ? transfer.label : state;
+    const detailOpen = S.transferCenterDetails.has(transfer.id);
+    const detail = detailOpen && transfer.job
+      ? h("div", { class: "transfer-center-details" },
+          h("span", { text: `Stage: ${transfer.job.state || "unknown"}` }),
+          h("span", { text: `Verification: ${transfer.job.verification_state || "not recorded"}` }),
+          h("span", { text: `Cleanup: ${transfer.job.cleanup_state || "not requested"}` }),
+          h("span", { text: `Folder: ${transfer.folder || "—"} · ${fmtSize(transfer.size || 0)}` }),
+          transfer.error ? h("span", { text: `Reason: ${transfer.error}` }) : null)
+      : null;
+    const timing = transfer.speed ? ` · ${fmtSize(transfer.speed)}/s` : "";
+    const stamp = transfer.created ? ` · ${fmtDate(new Date(transfer.created * 1000).toISOString())}` : "";
     list.append(h("article", { class: `transfer-center-row ${state}`, "data-transfer-id": transfer.id },
       h("div", { class: "transfer-center-row-head" },
         h("strong", { text: transfer.name || "Untitled transfer", title: transfer.name || "" }),
-        h("span", { class: "transfer-center-state", text: state })),
+         h("span", { class: "transfer-center-state", text: displayState }),
+         transfer.kind === "auto" && transferCenterBucket(state) === "active"
+           ? h("span", { class: "transfer-progress-ring inline", "aria-label": "Transfer active" })
+           : null),
       h("div", { class: "transfer-track" }, h("i", { style: `width:${pct}%` })),
-      h("div", { class: "transfer-center-row-foot" },
-        h("span", { text: transferSub(transfer) }), actions)
+          h("div", { class: "transfer-center-row-foot" },
+          h("span", { text: `${transfer.vault ? `${transfer.vault} · ` : ""}${transfer.folder ? `${transfer.folder} · ` : ""}${transfer.kind === "auto" ? `${fmtSize(transfer.sent || 0)} of ${fmtSize(transfer.size || 0)}` : transferSub(transfer)}${timing}${stamp}${transfer.error ? ` · ${transfer.error}` : ""}` }), actions),
+       detail
     ));
   });
   if (focusId && focusLabel) {
